@@ -20,6 +20,7 @@ export class WhisperTranscriber {
   private serverProcess?: ChildProcess;
   private serverUrl = '';
   private serverExitError?: Error;
+  private serverStderrTail = '';
   private requestQueue: Promise<unknown> = Promise.resolve();
   /** Terms whisper should prefer, e.g. "TF-IDF, XGBoost"; whisper reads only ~224 tokens of it */
   vocabularyPrompt = '';
@@ -41,14 +42,13 @@ export class WhisperTranscriber {
     );
     this.serverProcess = serverProcess;
 
-    let stderrTail = '';
     serverProcess.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString()).slice(-2000);
+      this.serverStderrTail = (this.serverStderrTail + chunk.toString()).slice(-2000);
     });
     serverProcess.on('error', (error) => (this.serverExitError = error));
     serverProcess.on(
       'exit',
-      (code) => (this.serverExitError ??= new Error(`whisper-server exited with code ${code}: ${stderrTail.slice(-500)}`)),
+      (code) => (this.serverExitError ??= new Error(`whisper-server exited with code ${code}: ${this.serverStderrTail.slice(-500)}`)),
     );
 
     const deadline = Date.now() + SERVER_READY_TIMEOUT_MS;
@@ -62,7 +62,7 @@ export class WhisperTranscriber {
       await sleep(200);
     }
     this.stop();
-    throw new Error(`whisper-server was not ready after ${SERVER_READY_TIMEOUT_MS} ms: ${stderrTail}`);
+    throw new Error(`whisper-server was not ready after ${SERVER_READY_TIMEOUT_MS} ms: ${this.serverStderrTail}`);
   }
 
   transcribe(samples: Float32Array): Promise<string> {
@@ -83,9 +83,11 @@ export class WhisperTranscriber {
     form.append('response_format', 'json');
     form.append('temperature', '0');
     if (this.vocabularyPrompt) form.append('prompt', this.vocabularyPrompt);
-    // a bare "fetch failed" hides why the server died
-    const response = await fetch(`${this.serverUrl}/inference`, { method: 'POST', body: form }).catch((error: Error) => {
-      throw this.serverExitError ?? error;
+    // a bare "fetch failed" hides why; a crashed server closes the socket before its exit event arrives
+    const response = await fetch(`${this.serverUrl}/inference`, { method: 'POST', body: form }).catch(async (error: Error) => {
+      await sleep(1000);
+      const cause = error.cause instanceof Error ? error.cause.message : String(error.cause);
+      throw this.serverExitError ?? new Error(`${error.message} (${cause}); whisper-server: ${this.serverStderrTail.slice(-300)}`);
     });
     if (!response.ok) throw new Error(`whisper-server answered ${response.status}: ${await response.text()}`);
     const { text } = (await response.json()) as { text: string };
