@@ -330,12 +330,12 @@ function buildVocabularyPrompt(): string {
 
 function registerShortcuts(): void {
   const isAskRegistered = globalShortcut.register(ASK_SHORTCUT, () => {
-    if (!mainWindow?.isVisible()) mainWindow?.showInactive();
+    if (mainWindow?.isMinimized()) mainWindow.restore();
     askAssistant();
   });
   const isToggleRegistered = globalShortcut.register(TOGGLE_WINDOW_SHORTCUT, () => {
-    if (mainWindow?.isVisible()) mainWindow.hide();
-    else mainWindow?.showInactive();
+    if (mainWindow?.isMinimized()) mainWindow.restore();
+    else mainWindow?.minimize();
   });
   if (!isAskRegistered || !isToggleRegistered) {
     sendStatus('Гарячу клавішу зайняла інша програма, користуйся кнопками у вікні', true);
@@ -370,7 +370,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle('stop-call', () => stopCall());
   ipcMain.on('ask', (_event, customQuestion?: string) => askAssistant(customQuestion?.trim() || undefined));
   ipcMain.on('cancel-answer', () => activeCall?.claudeSession.cancelCurrentAnswer());
-  ipcMain.on('hide-window', () => mainWindow?.hide());
+  // minimize, not hide: a hidden window loses its taskbar icon and looks closed
+  ipcMain.on('hide-window', () => mainWindow?.minimize());
   // will-quit stops the call, so the recording is saved
   ipcMain.on('quit-app', () => app.quit());
   ipcMain.on('set-pointer-over-panel', (_event, isOverPanel: boolean) => {
