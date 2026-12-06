@@ -24,14 +24,14 @@ function segment(...chunks: Float32Array[]): Float32Array[] {
 }
 
 test('speech between pauses becomes one phrase with pre-roll and trailing silence', () => {
-  const phrases = segment(silence(0.5), tone(1), silence(0.6));
+  const phrases = segment(silence(0.5), tone(1), silence(1));
   assert.equal(phrases.length, 1);
   const seconds = phrases[0].length / SAMPLE_RATE;
-  assert.ok(seconds >= 1.3 && seconds <= 1.9, `phrase length ${seconds}s`);
+  assert.ok(seconds >= 1.7 && seconds <= 2.4, `phrase length ${seconds}s`);
 });
 
 test('a pause closes a phrase so two utterances give two phrases', () => {
-  assert.equal(segment(tone(1), silence(0.6), tone(1), silence(0.6)).length, 2);
+  assert.equal(segment(tone(1), silence(1), tone(1), silence(1)).length, 2);
 });
 
 test('a short pause inside speech does not split the phrase', () => {

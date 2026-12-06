@@ -1,8 +1,10 @@
 import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, screen, session } from 'electron';
 import electronUpdater from 'electron-updater';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { promisify } from 'node:util';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { CallRecording, type RecordedAnswer } from './call-recording.js';
 import { ClaudeSession } from './claude-session.js';
 import { extractDocumentText, extractVocabularyTerms, SUPPORTED_DOCUMENT_EXTENSIONS } from './documents.js';
@@ -45,6 +47,14 @@ const MODEL_DOWNLOADS = [
     path: WHISPER_VAD_MODEL_PATH,
   },
 ];
+// the bundled whisper-server runs on the CPU; with an NVIDIA driver a CUDA build is fetched once in the background
+const CUDA_WHISPER_DIRECTORY = join(app.getPath('userData'), 'whisper-cuda');
+const CUDA_WHISPER_SERVER_PATH = join(CUDA_WHISPER_DIRECTORY, 'Release', 'whisper-server.exe');
+const CUDA_WHISPER_DOWNLOAD = {
+  url: 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-cublas-12.4.0-bin-x64.zip',
+  sha256: '443110ddaad70d4290ab2e77179e31cf712035bbc4fad56bb4519a90c917b39c',
+  path: join(app.getPath('userData'), 'whisper-cuda.zip'),
+};
 const TRANSCRIPT_WINDOW_FOR_QUESTION_MS = 2 * 60_000;
 // ~50k tokens: a bigger context slows down every answer
 const MAX_DOCUMENT_CHARACTERS = 150_000;
@@ -101,17 +111,10 @@ async function startCall(): Promise<void> {
   if (activeCall) return;
 
   transcriptLines = [];
-  const transcriber = new WhisperTranscriber({
-    serverPath: WHISPER_SERVER_PATH,
-    modelPath: WHISPER_MODEL_PATH,
-    language: 'uk',
-    vadModelPath: WHISPER_VAD_MODEL_PATH,
-    logPath: join(app.getPath('userData'), 'whisper.log'),
-  });
-  transcriber.vocabularyPrompt = buildVocabularyPrompt();
   const claudeSession = startClaudeSession(claudePath);
+  let transcriber: WhisperTranscriber;
   try {
-    await transcriber.start();
+    transcriber = await startTranscriber();
   } catch (error) {
     claudeSession.stop();
     throw error;
@@ -145,6 +148,59 @@ async function stopCall(): Promise<void> {
   await call.transcriber.stop();
   call.recording.finish(callTranscriptLines, [...call.answers.values()]);
   sendStatus(`Запис збережено: ${call.recording.directory}`);
+}
+
+async function startTranscriber(): Promise<WhisperTranscriber> {
+  if (IS_WINDOWS_INSTALL && existsSync(CUDA_WHISPER_SERVER_PATH)) {
+    const cudaTranscriber = createTranscriber(CUDA_WHISPER_SERVER_PATH);
+    try {
+      await cudaTranscriber.start();
+      return cudaTranscriber;
+    } catch (error) {
+      sendStatus(`Відеокарта недоступна, розпізнаю на процесорі: ${(error as Error).message}`, true);
+    }
+  }
+  const transcriber = createTranscriber(WHISPER_SERVER_PATH);
+  await transcriber.start();
+  return transcriber;
+}
+
+function createTranscriber(serverPath: string): WhisperTranscriber {
+  const transcriber = new WhisperTranscriber({
+    serverPath,
+    modelPath: WHISPER_MODEL_PATH,
+    language: 'uk',
+    vadModelPath: WHISPER_VAD_MODEL_PATH,
+    logPath: join(app.getPath('userData'), 'whisper.log'),
+  });
+  transcriber.vocabularyPrompt = buildVocabularyPrompt();
+  return transcriber;
+}
+
+function hasNvidiaDriver(): boolean {
+  return existsSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'nvcuda.dll'));
+}
+
+async function prepareCudaWhisper(): Promise<void> {
+  if (existsSync(CUDA_WHISPER_SERVER_PATH)) return;
+  await downloadFileIfMissing(CUDA_WHISPER_DOWNLOAD.url, CUDA_WHISPER_DOWNLOAD.path, CUDA_WHISPER_DOWNLOAD.sha256, (percent) => {
+    if (percent % 10 === 0) sendStatus(`Завантаження прискорення для відеокарти: ${percent}%`);
+  });
+  // extracted next to the target and renamed, so a half-extracted folder is never taken for a ready one
+  const extractingDirectory = `${CUDA_WHISPER_DIRECTORY}.part`;
+  rmSync(extractingDirectory, { recursive: true, force: true });
+  mkdirSync(extractingDirectory, { recursive: true });
+  const windowsTar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+  await promisify(execFile)(windowsTar, ['-xf', CUDA_WHISPER_DOWNLOAD.path, '-C', extractingDirectory]);
+  // the CUDA zip, like the CPU one, expects the MSVC runtime the installer ships next to the bundled server
+  const bundledWhisperDirectory = dirname(WHISPER_SERVER_PATH);
+  for (const runtimeFile of readdirSync(bundledWhisperDirectory).filter((file) => /^(msvcp|vcruntime|vcomp)/i.test(file))) {
+    copyFileSync(join(bundledWhisperDirectory, runtimeFile), join(extractingDirectory, 'Release', runtimeFile));
+  }
+  rmSync(CUDA_WHISPER_DIRECTORY, { recursive: true, force: true });
+  renameSync(extractingDirectory, CUDA_WHISPER_DIRECTORY);
+  rmSync(CUDA_WHISPER_DOWNLOAD.path);
+  sendStatus('Прискорення для відеокарти готове: діє з наступного дзвінка');
 }
 
 function resolveClaudePath(): string {
@@ -460,6 +516,9 @@ app.whenReady().then(() => {
   registerIpcHandlers();
   createMainWindow();
   if (IS_WINDOWS_INSTALL) checkForUpdatesWithConsent();
+  if (IS_WINDOWS_INSTALL && hasNvidiaDriver()) {
+    prepareCudaWhisper().catch((error: Error) => sendStatus(`Прискорення для відеокарти: ${error.message}`, true));
+  }
 });
 
 app.on('window-all-closed', () => app.quit());
