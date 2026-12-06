@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "esnext",
+    "moduleDetection": "legacy",
+    "lib": ["es2023", "dom", "dom.iterable"],
+    "rootDir": ".",
+    "outDir": "../../dist/renderer",
+    "strict": true,
+    "types": [],
+    "skipLibCheck": true
+  },
+  "include": ["*.ts", "../shared/*.d.ts"]
+}

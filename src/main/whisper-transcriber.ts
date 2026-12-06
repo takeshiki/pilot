@@ -1,0 +1,108 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { SAMPLE_RATE } from './phrase-segmenter.js';
+import { encodeWav } from './wav.js';
+
+const SERVER_READY_TIMEOUT_MS = 60_000;
+// whisper.cpp returns no text for input shorter than 1 s, so short replies ("Так.") are padded with silence
+const MIN_TRANSCRIBED_SAMPLES = Math.round(SAMPLE_RATE * 1.1);
+
+export interface WhisperTranscriberOptions {
+  readonly serverPath: string;
+  readonly modelPath: string;
+  readonly language: string;
+  /** Silero VAD model: whisper skips non-speech instead of inventing "Дякую." on silence */
+  readonly vadModelPath: string;
+}
+
+export class WhisperTranscriber {
+  private serverProcess?: ChildProcess;
+  private serverUrl = '';
+  private requestQueue: Promise<unknown> = Promise.resolve();
+  /** Terms whisper should prefer, e.g. "TF-IDF, XGBoost"; whisper reads only ~224 tokens of it */
+  vocabularyPrompt = '';
+
+  constructor(private readonly options: WhisperTranscriberOptions) {}
+
+  async start(): Promise<void> {
+    const port = await findFreePort();
+    this.serverUrl = `http://127.0.0.1:${port}`;
+    const serverProcess = spawn(
+      this.options.serverPath,
+      // no `-nt`: with it whisper-server returns only the first sentence of a phrase
+      [
+        ...['-m', this.options.modelPath, '-l', this.options.language],
+        ...['--vad', '--vad-model', this.options.vadModelPath],
+        ...['--host', '127.0.0.1', '--port', String(port)],
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    this.serverProcess = serverProcess;
+
+    let stderrTail = '';
+    serverProcess.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString()).slice(-2000);
+    });
+    let exitError: Error | undefined;
+    serverProcess.on('error', (error) => (exitError = error));
+    serverProcess.on('exit', (code) => (exitError ??= new Error(`whisper-server exited with code ${code}: ${stderrTail}`)));
+
+    const deadline = Date.now() + SERVER_READY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (exitError) throw exitError;
+      try {
+        if ((await fetch(this.serverUrl)).ok) return;
+      } catch {
+        // the server listens only after the model is loaded
+      }
+      await sleep(200);
+    }
+    this.stop();
+    throw new Error(`whisper-server was not ready after ${SERVER_READY_TIMEOUT_MS} ms: ${stderrTail}`);
+  }
+
+  transcribe(samples: Float32Array): Promise<string> {
+    // one request at a time keeps phrases in speaking order
+    const transcription = this.requestQueue.then(() => this.requestTranscription(samples));
+    this.requestQueue = transcription.catch(() => undefined);
+    return transcription;
+  }
+
+  stop(): void {
+    this.serverProcess?.kill();
+    this.serverProcess = undefined;
+  }
+
+  private async requestTranscription(samples: Float32Array): Promise<string> {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(encodeWav(padWithSilence(samples)))], { type: 'audio/wav' }), 'phrase.wav');
+    form.append('response_format', 'json');
+    form.append('temperature', '0');
+    if (this.vocabularyPrompt) form.append('prompt', this.vocabularyPrompt);
+    const response = await fetch(`${this.serverUrl}/inference`, { method: 'POST', body: form });
+    if (!response.ok) throw new Error(`whisper-server answered ${response.status}: ${await response.text()}`);
+    const { text } = (await response.json()) as { text: string };
+    // segments come one per line
+    return text.replace(/\s+/g, ' ').trim();
+  }
+}
+
+function padWithSilence(samples: Float32Array): Float32Array {
+  if (samples.length >= MIN_TRANSCRIBED_SAMPLES) return samples;
+  const padded = new Float32Array(MIN_TRANSCRIBED_SAMPLES);
+  padded.set(samples);
+  return padded;
+}
+
+
+function findFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      server.close(() => (typeof address === 'object' && address ? resolve(address.port) : reject(new Error('no free port'))));
+    });
+  });
+}

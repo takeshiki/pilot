@@ -1,0 +1,10 @@
+node_modules/
+dist/
+spike/node_modules/
+spike/*.wav
+spike/*.aiff
+*.m4a
+spike/documents/
+.DS_Store
+.env*
+*.log

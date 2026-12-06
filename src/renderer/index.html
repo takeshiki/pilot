@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="uk">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' blob:; style-src 'self'"
+    />
+    <title>Open Copilot</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="renderer.js" defer></script>
+  </head>
+  <body>
+    <header class="bar">
+      <button type="button" class="play-button" id="call-toggle" title="Почати слухати" aria-label="Почати слухати">▶</button>
+      <span class="brand" id="brand">Open Copilot</span>
+      <span class="recording" id="recording" hidden>
+        <span class="recording-dot" aria-hidden="true"></span>
+        <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span id="call-timer">00:00</span>
+      </span>
+      <label class="toggle" id="auto-hints-toggle" hidden>
+        <input type="checkbox" id="auto-hints" checked />
+        <span>Авто</span>
+      </label>
+      <span class="spacer"></span>
+      <button type="button" class="bar-action" id="ask-button" hidden>
+        Підказати <kbd id="ask-shortcut-key"></kbd>
+      </button>
+      <button type="button" class="bar-action" id="hide-window">
+        Сховати <kbd id="hide-shortcut-key"></kbd>
+      </button>
+      <button type="button" class="icon-button" id="quit-app" title="Закрити Open Copilot" aria-label="Закрити Open Copilot">✕</button>
+    </header>
+
+    <section class="panel call-panel" id="call-section">
+      <nav class="tabs" role="tablist" aria-label="Розділи">
+        <button type="button" role="tab" id="tab-hints" aria-controls="hints-view" aria-selected="true">✦ Підказки</button>
+        <button type="button" role="tab" id="tab-transcript" aria-controls="transcript-view" aria-selected="false">Транскрипт</button>
+        <button type="button" role="tab" id="tab-documents" aria-controls="documents-view" aria-selected="false">Документи</button>
+        <span class="spacer"></span>
+        <button type="button" class="icon-button" id="copy-answer" title="Скопіювати останню підказку" aria-label="Скопіювати останню підказку">⧉</button>
+      </nav>
+
+      <ol class="view chat" id="hints-view" role="tabpanel" aria-labelledby="tab-hints" aria-live="polite">
+        <li class="chat-empty" id="hints-empty">Натисни ▶ — і підказки зʼявлятимуться самі, коли співрозмовник поставить питання.</li>
+      </ol>
+      <ol class="view transcript" id="transcript-view" role="tabpanel" aria-labelledby="tab-transcript" hidden></ol>
+      <div class="view" id="documents-view" role="tabpanel" aria-labelledby="tab-documents" hidden>
+        <div id="drop-zone">Перетягни сюди PDF, DOCX, MD або TXT, щоб Claude їх знав</div>
+        <button type="button" id="add-documents" class="ghost">Додати документи</button>
+        <ul id="document-list"></ul>
+      </div>
+
+      <form id="question-form" class="composer">
+        <input id="question-input" autocomplete="off" placeholder="Спитати Claude…" aria-label="Своє питання" />
+        <button type="submit" class="icon-button" aria-label="Спитати">↵</button>
+      </form>
+    </section>
+
+    <p id="status" role="status"></p>
+  </body>
+</html>

@@ -1,0 +1,357 @@
+import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, screen, session } from 'electron';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join } from 'node:path';
+import { CallRecording, type RecordedAnswer } from './call-recording.js';
+import { ClaudeSession } from './claude-session.js';
+import { extractDocumentText, extractVocabularyTerms, SUPPORTED_DOCUMENT_EXTENSIONS } from './documents.js';
+import { PhraseSegmenter } from './phrase-segmenter.js';
+import { isQuestion, isWhisperHallucination } from './transcript-phrases.js';
+import { WhisperTranscriber } from './whisper-transcriber.js';
+
+const CLAUDE_MODEL = process.env.OPEN_COPILOT_CLAUDE_MODEL ?? 'haiku';
+const WHISPER_SERVER_PATH = process.env.OPEN_COPILOT_WHISPER_SERVER ?? 'whisper-server';
+// on the owner's live voice large-v3-turbo kept English tech terms that medium garbled (see PLAN.md)
+const WHISPER_MODEL_PATH =
+  process.env.OPEN_COPILOT_WHISPER_MODEL ?? join(homedir(), '.local/share/whisper/ggml-large-v3-turbo.bin');
+const WHISPER_VAD_MODEL_PATH =
+  process.env.OPEN_COPILOT_WHISPER_VAD_MODEL ?? join(homedir(), '.local/share/whisper/ggml-silero-v5.1.2.bin');
+const TRANSCRIPT_WINDOW_FOR_QUESTION_MS = 2 * 60_000;
+// ~50k tokens: a bigger context slows down every answer
+const MAX_DOCUMENT_CHARACTERS = 150_000;
+// a crash right after start (not logged in, bad model) must not turn into a restart loop
+const MIN_CLAUDE_UPTIME_FOR_RESTART_MS = 10_000;
+// a question often spans several phrases: the hint waits until the other side has been quiet this long
+const AUTO_HINT_PAUSE_MS = 1500;
+// Cmd+Enter and Esc are left alone: as global shortcuts they would break sending in Gmail/Slack and Esc everywhere
+const ASK_SHORTCUT = 'CommandOrControl+Shift+Enter';
+const TOGGLE_WINDOW_SHORTCUT = 'CommandOrControl+\\';
+
+const ASSISTANT_INSTRUCTIONS = `Ти — асистент користувача під час живого дзвінка. Усі учасники знають про тебе і погодились на твою участь.
+Відповідай українською і так коротко, щоб відповідь читалась за кілька секунд:
+- перший рядок: суть відповіді одним реченням;
+- далі до 5 коротких пунктів, кожен починається з "- ".
+Без вступу, заголовків і жирного шрифту.
+Якщо питання стосується документів користувача, спирайся на них. Якщо відповіді немає ні в документах, ні в розмові, так і скажи.
+Транскрипт розпізнано автоматично з української, і в ньому бувають помилки: перекручені слова, англійські терміни, записані кирилицею або схожими словами (наприклад, «Null.js» замість Node.js, «UN-driven» замість event-driven). Вгадуй задуманий термін за змістом розмови і документів та відповідай на задумане питання. Не вказуй на помилки розпізнавання і не перепитуй через них.`;
+
+interface ActiveCall {
+  readonly transcriber: WhisperTranscriber;
+  readonly segmenters: Record<TranscriptSpeaker, PhraseSegmenter>;
+  readonly recording: CallRecording;
+  readonly answers: Map<number, RecordedAnswer>;
+  autoHintTimer?: NodeJS.Timeout;
+  claudeSession: ClaudeSession;
+  claudeStartedAt: number;
+}
+
+let mainWindow: BrowserWindow | undefined;
+let activeCall: ActiveCall | undefined;
+let isAutoHintsEnabled = true;
+let transcriptLines: TranscriptLine[] = [];
+const documents = new Map<string, { name: string; text: string }>();
+
+function sendEvent(event: CopilotEvent): void {
+  mainWindow?.webContents.send('copilot-event', event);
+}
+
+function sendStatus(message: string, isError = false): void {
+  if (isError) console.error(message);
+  sendEvent({ type: 'status', message, isError });
+}
+
+// the owner asks every participant for consent out loud before pressing ▶ (see PLAN.md)
+async function startCall(): Promise<void> {
+  if (activeCall) return;
+
+  transcriptLines = [];
+  const transcriber = new WhisperTranscriber({
+    serverPath: WHISPER_SERVER_PATH,
+    modelPath: WHISPER_MODEL_PATH,
+    language: 'uk',
+    vadModelPath: WHISPER_VAD_MODEL_PATH,
+  });
+  transcriber.vocabularyPrompt = buildVocabularyPrompt();
+  const claudeSession = startClaudeSession();
+  try {
+    await transcriber.start();
+  } catch (error) {
+    claudeSession.stop();
+    throw error;
+  }
+
+  activeCall = {
+    transcriber,
+    claudeSession,
+    claudeStartedAt: Date.now(),
+    recording: new CallRecording(join(app.getPath('documents'), 'open-copilot', 'sessions')),
+    answers: new Map(),
+    segmenters: {
+      me: new PhraseSegmenter((phrase) => transcribePhrase('me', phrase)),
+      them: new PhraseSegmenter((phrase) => transcribePhrase('them', phrase)),
+    },
+  };
+  registerShortcuts();
+  sendEvent({ type: 'call-state', isActive: true });
+}
+
+function stopCall(): void {
+  globalShortcut.unregisterAll();
+  if (!activeCall) return;
+  clearTimeout(activeCall.autoHintTimer);
+  activeCall.transcriber.stop();
+  activeCall.claudeSession.stop();
+  const { recording, answers } = activeCall;
+  activeCall = undefined;
+  sendEvent({ type: 'call-state', isActive: false });
+  recording.finish(transcriptLines, [...answers.values()]);
+  sendStatus(`Запис збережено: ${recording.directory}`);
+}
+
+function startClaudeSession(): ClaudeSession {
+  const sessionDirectory = join(app.getPath('userData'), 'claude-session');
+  mkdirSync(sessionDirectory, { recursive: true });
+  const systemPromptPath = join(sessionDirectory, 'system-prompt.md');
+  writeFileSync(systemPromptPath, buildSystemPrompt());
+
+  const claudeSession = new ClaudeSession({
+    model: CLAUDE_MODEL,
+    systemPromptPath,
+    workingDirectory: sessionDirectory,
+  });
+  claudeSession.on('delta', (answerId, text) => {
+    const recordedAnswer = activeCall?.answers.get(answerId);
+    if (recordedAnswer) recordedAnswer.text += text;
+    sendEvent({ type: 'answer-delta', answerId, text });
+  });
+  claudeSession.on('done', (answerId, outcome, errorText) => {
+    const recordedAnswer = activeCall?.answers.get(answerId);
+    if (recordedAnswer) recordedAnswer.outcome = outcome;
+    sendEvent({ type: 'answer-done', answerId, outcome, errorText });
+  });
+  claudeSession.on('crashed', (errorText) => {
+    if (!activeCall || activeCall.claudeSession !== claudeSession) return;
+    if (Date.now() - activeCall.claudeStartedAt < MIN_CLAUDE_UPTIME_FOR_RESTART_MS) {
+      sendStatus(`Claude не працює, підказки недоступні: ${errorText}`, true);
+      return;
+    }
+    sendStatus('Claude перезапускається…', true);
+    restartClaudeSession();
+  });
+  claudeSession.start();
+  return claudeSession;
+}
+
+function restartClaudeSession(): void {
+  if (!activeCall) return;
+  activeCall.claudeSession.stop();
+  activeCall.claudeSession = startClaudeSession();
+  activeCall.claudeStartedAt = Date.now();
+}
+
+function buildSystemPrompt(): string {
+  if (documents.size === 0) return ASSISTANT_INSTRUCTIONS;
+  const documentBlocks = [...documents.values()]
+    .map((document) => `<document name="${document.name}">\n${document.text}\n</document>`)
+    .join('\n');
+  return `${ASSISTANT_INSTRUCTIONS}\n\nДокументи користувача:\n<documents>\n${documentBlocks}\n</documents>`;
+}
+
+function transcribePhrase(speaker: TranscriptSpeaker, phrase: Float32Array): void {
+  const call = activeCall;
+  if (!call) return;
+  const timestamp = Date.now();
+  call.transcriber
+    .transcribe(phrase)
+    .then((text) => {
+      if (activeCall !== call || text === '' || isWhisperHallucination(text)) return;
+      const line: TranscriptLine = { speaker, text, timestamp };
+      transcriptLines.push(line);
+      sendEvent({ type: 'transcript-line', line });
+      if (speaker === 'them') scheduleAutoHint(call, text);
+    })
+    .catch((error: Error) => sendStatus(`Розпізнавання мови: ${error.message}`, true));
+}
+
+function scheduleAutoHint(call: ActiveCall, theirPhrase: string): void {
+  if (!isAutoHintsEnabled) return;
+  const isHintPending = call.autoHintTimer !== undefined;
+  if (!isHintPending && !isQuestion(theirPhrase)) return;
+  // every new phrase of theirs restarts the pause, so a question spread over phrases gets one hint
+  clearTimeout(call.autoHintTimer);
+  call.autoHintTimer = setTimeout(() => {
+    call.autoHintTimer = undefined;
+    if (activeCall === call && isAutoHintsEnabled) askAssistant();
+  }, AUTO_HINT_PAUSE_MS);
+}
+
+function askAssistant(customQuestion?: string): void {
+  if (!activeCall) {
+    sendStatus('Спершу почни дзвінок', true);
+    return;
+  }
+  const recentLines = transcriptLines.filter(
+    (line) => line.timestamp >= Date.now() - TRANSCRIPT_WINDOW_FOR_QUESTION_MS,
+  );
+  if (!customQuestion && recentLines.length === 0) {
+    sendStatus('Ще немає реплік, до яких можна підказати', true);
+    return;
+  }
+
+  const transcriptText = recentLines
+    .map((line) => `${line.speaker === 'me' ? 'я' : 'вони'}: ${line.text}`)
+    .join('\n');
+  const task = customQuestion
+    ? `Моє питання: ${customQuestion}`
+    : 'Підкажи, що мені відповісти на останнє питання чи тему співрозмовника.';
+  const prompt = recentLines.length
+    ? `Останні репліки дзвінка (я — користувач, вони — співрозмовник):\n${transcriptText}\n\n${task}`
+    : task;
+
+  try {
+    const answerId = activeCall.claudeSession.ask(prompt);
+    const lastTheirLine = recentLines.findLast((line) => line.speaker === 'them');
+    const question = customQuestion ?? lastTheirLine?.text ?? 'Підказка до останніх реплік';
+    activeCall.answers.set(answerId, { question, timestamp: Date.now(), text: '' });
+    sendEvent({ type: 'answer-start', answerId, question });
+  } catch (error) {
+    sendStatus(`Claude недоступний: ${(error as Error).message}`, true);
+  }
+}
+
+async function addDocuments(paths?: string[]): Promise<void> {
+  let filePaths = paths;
+  if (!filePaths) {
+    const selection = await dialog.showOpenDialog(mainWindow!, {
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Документи', extensions: SUPPORTED_DOCUMENT_EXTENSIONS }],
+    });
+    filePaths = selection.filePaths;
+  }
+  if (filePaths.length === 0) return;
+
+  try {
+    for (const filePath of filePaths) {
+      const text = (await extractDocumentText(filePath)).trim();
+      if (text === '') throw new Error(`${basename(filePath)}: у файлі немає тексту (скан без OCR?)`);
+      const otherDocumentsCharacters = [...documents]
+        .filter(([documentPath]) => documentPath !== filePath)
+        .reduce((total, [, document]) => total + document.text.length, 0);
+      if (otherDocumentsCharacters + text.length > MAX_DOCUMENT_CHARACTERS) {
+        throw new Error(
+          `${basename(filePath)}: документи завеликі, разом ${otherDocumentsCharacters + text.length} символів при максимумі ${MAX_DOCUMENT_CHARACTERS}`,
+        );
+      }
+      documents.set(filePath, { name: basename(filePath), text });
+    }
+  } finally {
+    onDocumentsChanged();
+  }
+}
+
+function onDocumentsChanged(): void {
+  sendEvent({
+    type: 'documents',
+    documents: [...documents].map(([path, document]) => ({
+      path,
+      name: document.name,
+      characterCount: document.text.length,
+    })),
+  });
+  if (activeCall) activeCall.transcriber.vocabularyPrompt = buildVocabularyPrompt();
+  // the documents live in the system prompt, which is fixed for a running claude process
+  restartClaudeSession();
+}
+
+function buildVocabularyPrompt(): string {
+  return extractVocabularyTerms([...documents.values()].map((document) => document.text));
+}
+
+function registerShortcuts(): void {
+  const isAskRegistered = globalShortcut.register(ASK_SHORTCUT, () => {
+    if (!mainWindow?.isVisible()) mainWindow?.showInactive();
+    askAssistant();
+  });
+  const isToggleRegistered = globalShortcut.register(TOGGLE_WINDOW_SHORTCUT, () => {
+    if (mainWindow?.isVisible()) mainWindow.hide();
+    else mainWindow?.showInactive();
+  });
+  if (!isAskRegistered || !isToggleRegistered) {
+    sendStatus('Гарячу клавішу зайняла інша програма, користуйся кнопками у вікні', true);
+  }
+}
+
+function createMainWindow(): void {
+  const { workArea } = screen.getPrimaryDisplay();
+  // a transparent overlay over the whole screen, still an ordinary window: screen sharing shows it (no content protection)
+  mainWindow = new BrowserWindow({
+    title: 'Open Copilot',
+    ...workArea,
+    alwaysOnTop: true,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    backgroundColor: '#00000000',
+    webPreferences: { preload: join(import.meta.dirname, 'preload.cjs') },
+  });
+  // stays above full-screen Zoom/Meet and on every desktop
+  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  // clicks outside the panels reach the apps underneath; the renderer turns this off while the pointer is on a panel
+  mainWindow.setIgnoreMouseEvents(true, { forward: true });
+  mainWindow.loadFile(join(import.meta.dirname, '../renderer/index.html'));
+  mainWindow.on('closed', () => (mainWindow = undefined));
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('start-call', () => startCall());
+  ipcMain.handle('stop-call', () => stopCall());
+  ipcMain.on('ask', (_event, customQuestion?: string) => askAssistant(customQuestion?.trim() || undefined));
+  ipcMain.on('cancel-answer', () => activeCall?.claudeSession.cancelCurrentAnswer());
+  ipcMain.on('hide-window', () => mainWindow?.hide());
+  // will-quit stops the call, so the recording is saved
+  ipcMain.on('quit-app', () => app.quit());
+  ipcMain.on('set-pointer-over-panel', (_event, isOverPanel: boolean) => {
+    if (isOverPanel === true) mainWindow?.setIgnoreMouseEvents(false);
+    else mainWindow?.setIgnoreMouseEvents(true, { forward: true });
+  });
+  ipcMain.on('set-auto-hints', (_event, isEnabled: boolean) => {
+    isAutoHintsEnabled = isEnabled === true;
+    if (!isAutoHintsEnabled && activeCall) {
+      clearTimeout(activeCall.autoHintTimer);
+      activeCall.autoHintTimer = undefined;
+    }
+  });
+  ipcMain.handle('add-documents', (_event, paths?: string[]) => addDocuments(paths));
+  ipcMain.on('remove-document', (_event, path: string) => {
+    if (documents.delete(path)) onDocumentsChanged();
+  });
+  ipcMain.on('audio-frames', (_event, speaker: TranscriptSpeaker, samples: unknown) => {
+    if (!(samples instanceof Float32Array)) throw new Error('audio frames must be a Float32Array');
+    if (speaker !== 'me' && speaker !== 'them') throw new Error(`unknown speaker ${String(speaker)}`);
+    if (!activeCall) return;
+    activeCall.recording.appendAudio(speaker, samples);
+    activeCall.segmenters[speaker].push(samples);
+  });
+}
+
+app.whenReady().then(() => {
+  // system audio is taken through Chromium's loopback capture (CoreAudio tap on macOS, WASAPI on Windows)
+  session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
+    desktopCapturer
+      .getSources({ types: ['screen'] })
+      .then(([screenSource]) => callback({ video: screenSource, audio: 'loopback' }))
+      .catch((error: Error) => {
+        sendStatus(`Захоплення системного звуку: ${error.message}`, true);
+        callback({});
+      });
+  });
+  registerIpcHandlers();
+  createMainWindow();
+});
+
+app.on('window-all-closed', () => app.quit());
+app.on('will-quit', () => stopCall());
+// a plain kill skips will-quit and would leave whisper-server and claude running without a parent
+for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => app.quit());

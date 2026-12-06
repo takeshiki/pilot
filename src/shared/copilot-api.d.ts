@@ -1,0 +1,52 @@
+// Contract between the main process and the window, exposed by the preload script as `window.copilot`.
+
+type TranscriptSpeaker = 'me' | 'them';
+
+interface TranscriptLine {
+  readonly speaker: TranscriptSpeaker;
+  readonly text: string;
+  readonly timestamp: number;
+}
+
+interface DocumentSummary {
+  readonly path: string;
+  readonly name: string;
+  readonly characterCount: number;
+}
+
+type CopilotEvent =
+  | { readonly type: 'call-state'; readonly isActive: boolean }
+  | { readonly type: 'status'; readonly message: string; readonly isError: boolean }
+  | { readonly type: 'transcript-line'; readonly line: TranscriptLine }
+  | { readonly type: 'answer-start'; readonly answerId: number; readonly question: string }
+  | { readonly type: 'answer-delta'; readonly answerId: number; readonly text: string }
+  | {
+      readonly type: 'answer-done';
+      readonly answerId: number;
+      readonly outcome: 'completed' | 'cancelled' | 'failed';
+      readonly errorText?: string;
+    }
+  | { readonly type: 'documents'; readonly documents: DocumentSummary[] };
+
+interface CopilotApi {
+  startCall(): Promise<void>;
+  stopCall(): Promise<void>;
+  ask(customQuestion?: string): void;
+  cancelAnswer(): void;
+  setAutoHints(isEnabled: boolean): void;
+  hideWindow(): void;
+  /** Ends the call (saving its recording) and closes the app. */
+  quitApp(): void;
+  /** The overlay covers the screen: outside its panels clicks must pass through to other apps. */
+  setPointerOverPanel(isOverPanel: boolean): void;
+  /** Without paths a file dialog is opened. */
+  addDocuments(paths?: string[]): Promise<void>;
+  removeDocument(path: string): void;
+  sendAudioFrames(speaker: TranscriptSpeaker, samples: Float32Array): void;
+  getPathForFile(file: File): string;
+  onEvent(listener: (event: CopilotEvent) => void): void;
+}
+
+interface Window {
+  readonly copilot: CopilotApi;
+}

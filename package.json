@@ -1,0 +1,25 @@
+{
+  "name": "open-copilot",
+  "version": "1.0.0",
+  "description": "Visible, consent-first AI call assistant on a headless Claude Code session",
+  "main": "dist/main/main.js",
+  "scripts": {
+    "build": "tsc -p . && tsc -p src/renderer && node -e \"for (const file of ['index.html', 'styles.css']) require('fs').cpSync('src/renderer/' + file, 'dist/renderer/' + file)\"",
+    "start": "npm run build && electron .",
+    "test": "npm run build && node --test 'dist/main/**/*.test.js'"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "electron": "^45.5.0",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "mammoth": "^1.13.0",
+    "pdfjs-dist": "^6.5.438"
+  }
+}
