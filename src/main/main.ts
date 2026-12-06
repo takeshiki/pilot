@@ -7,7 +7,7 @@ import { CallRecording, type RecordedAnswer } from './call-recording.js';
 import { ClaudeSession } from './claude-session.js';
 import { extractDocumentText, extractVocabularyTerms, SUPPORTED_DOCUMENT_EXTENSIONS } from './documents.js';
 import { PhraseSegmenter } from './phrase-segmenter.js';
-import { isQuestion, isWhisperHallucination } from './transcript-phrases.js';
+import { isWhisperHallucination } from './transcript-phrases.js';
 import { WhisperTranscriber } from './whisper-transcriber.js';
 import {
   CLAUDE_INSTALL_COMMAND,
@@ -50,8 +50,14 @@ const TRANSCRIPT_WINDOW_FOR_QUESTION_MS = 2 * 60_000;
 const MAX_DOCUMENT_CHARACTERS = 150_000;
 // a crash right after start (not logged in, bad model) must not turn into a restart loop
 const MIN_CLAUDE_UPTIME_FOR_RESTART_MS = 10_000;
-// a question often spans several phrases: the hint waits until the other side has been quiet this long
-const AUTO_HINT_PAUSE_MS = 1500;
+// a thought often spans several phrases: the hint waits until everyone has been quiet this long
+const AUTO_HINT_PAUSE_MS = 2000;
+// hints from every phrase would flood the chat
+const AUTO_HINT_MIN_INTERVAL_MS = 15_000;
+const AUTO_HINT_TASK =
+  'Якщо співрозмовник поставив питання, підкажи відповідь. Інакше дай корисне доповнення, факт з документів або уточнювальне питання. Якщо додати нічого — відповідай рівно «—».';
+const MANUAL_HINT_TASK = 'Підкажи, що мені відповісти на останнє питання чи тему співрозмовника.';
+const NOTHING_TO_ADD_ANSWER = '—';
 // Cmd+Enter and Esc are left alone: as global shortcuts they would break sending in Gmail/Slack and Esc everywhere
 const ASK_SHORTCUT = 'CommandOrControl+Shift+Enter';
 const TOGGLE_WINDOW_SHORTCUT = 'CommandOrControl+\\';
@@ -70,6 +76,7 @@ interface ActiveCall {
   readonly recording: CallRecording;
   readonly answers: Map<number, RecordedAnswer>;
   autoHintTimer?: NodeJS.Timeout;
+  lastAutoHintAt: number;
   readonly claudePath: string;
   claudeSession: ClaudeSession;
 }
@@ -78,6 +85,7 @@ let mainWindow: BrowserWindow | undefined;
 let activeCall: ActiveCall | undefined;
 let isAutoHintsEnabled = true;
 let transcriptLines: TranscriptLine[] = [];
+let panelRects: PanelRect[] = [];
 const documents = new Map<string, { name: string; text: string }>();
 
 function sendEvent(event: CopilotEvent): void {
@@ -102,6 +110,7 @@ async function startCall(): Promise<void> {
     modelPath: WHISPER_MODEL_PATH,
     language: 'uk',
     vadModelPath: WHISPER_VAD_MODEL_PATH,
+    logPath: join(app.getPath('userData'), 'whisper.log'),
   });
   transcriber.vocabularyPrompt = buildVocabularyPrompt();
   const claudeSession = startClaudeSession(claudePath);
@@ -118,6 +127,7 @@ async function startCall(): Promise<void> {
     claudeSession,
     recording: new CallRecording(join(app.getPath('documents'), 'open-copilot', 'sessions')),
     answers: new Map(),
+    lastAutoHintAt: 0,
     segmenters: {
       me: new PhraseSegmenter((phrase) => transcribePhrase('me', phrase)),
       them: new PhraseSegmenter((phrase) => transcribePhrase('them', phrase)),
@@ -127,17 +137,19 @@ async function startCall(): Promise<void> {
   sendEvent({ type: 'call-state', isActive: true });
 }
 
-function stopCall(): void {
+async function stopCall(): Promise<void> {
   globalShortcut.unregisterAll();
-  if (!activeCall) return;
-  clearTimeout(activeCall.autoHintTimer);
-  activeCall.transcriber.stop();
-  activeCall.claudeSession.stop();
-  const { recording, answers } = activeCall;
+  const call = activeCall;
+  if (!call) return;
+  clearTimeout(call.autoHintTimer);
+  call.claudeSession.stop();
+  const callTranscriptLines = transcriptLines;
   activeCall = undefined;
   sendEvent({ type: 'call-state', isActive: false });
-  recording.finish(transcriptLines, [...answers.values()]);
-  sendStatus(`Запис збережено: ${recording.directory}`);
+  // phrases still being recognized belong to the recording
+  await call.transcriber.stop();
+  call.recording.finish(callTranscriptLines, [...call.answers.values()]);
+  sendStatus(`Запис збережено: ${call.recording.directory}`);
 }
 
 function resolveClaudePath(): string {
@@ -183,6 +195,7 @@ function startClaudeSession(claudePath: string): ClaudeSession {
   claudeSession.on('done', (answerId, outcome, errorText) => {
     const recordedAnswer = activeCall?.answers.get(answerId);
     if (recordedAnswer) recordedAnswer.outcome = outcome;
+    if (recordedAnswer?.text.trim() === NOTHING_TO_ADD_ANSWER) activeCall?.answers.delete(answerId);
     sendEvent({ type: 'answer-done', answerId, outcome, errorText });
   });
   claudeSession.on('crashed', (errorText) => {
@@ -222,31 +235,37 @@ function transcribePhrase(speaker: TranscriptSpeaker, phrase: Float32Array): voi
   const call = activeCall;
   if (!call) return;
   const timestamp = Date.now();
+  // after stop the recognized tail still belongs to this call's recording, even if a new call has started
+  const callTranscriptLines = transcriptLines;
   call.transcriber
     .transcribe(phrase)
     .then((text) => {
-      if (activeCall !== call || text === '' || isWhisperHallucination(text)) return;
+      if (text === '' || isWhisperHallucination(text)) return;
       const line: TranscriptLine = { speaker, text, timestamp };
-      transcriptLines.push(line);
+      callTranscriptLines.push(line);
+      if (activeCall && activeCall !== call) return;
       sendEvent({ type: 'transcript-line', line });
-      if (speaker === 'them') scheduleAutoHint(call, text);
+      if (activeCall === call) scheduleAutoHint(call);
     })
-    .catch((error: Error) => sendStatus(`Розпізнавання мови: ${error.message}`, true));
+    .catch((error: Error) => {
+      if (activeCall === call) sendStatus(`Розпізнавання мови: ${error.message}`, true);
+    });
 }
 
-function scheduleAutoHint(call: ActiveCall, theirPhrase: string): void {
+function scheduleAutoHint(call: ActiveCall): void {
   if (!isAutoHintsEnabled) return;
-  const isHintPending = call.autoHintTimer !== undefined;
-  if (!isHintPending && !isQuestion(theirPhrase)) return;
-  // every new phrase of theirs restarts the pause, so a question spread over phrases gets one hint
+  // every new phrase restarts the pause, so a thought spread over phrases gets one hint
   clearTimeout(call.autoHintTimer);
+  const delay = Math.max(AUTO_HINT_PAUSE_MS, AUTO_HINT_MIN_INTERVAL_MS - (Date.now() - call.lastAutoHintAt));
   call.autoHintTimer = setTimeout(() => {
     call.autoHintTimer = undefined;
-    if (activeCall === call && isAutoHintsEnabled) askAssistant();
-  }, AUTO_HINT_PAUSE_MS);
+    if (activeCall !== call || !isAutoHintsEnabled) return;
+    call.lastAutoHintAt = Date.now();
+    askAssistant(undefined, AUTO_HINT_TASK);
+  }, delay);
 }
 
-function askAssistant(customQuestion?: string): void {
+function askAssistant(customQuestion?: string, defaultTask = MANUAL_HINT_TASK): void {
   if (!activeCall) {
     sendStatus('Спершу почни дзвінок', true);
     return;
@@ -262,17 +281,14 @@ function askAssistant(customQuestion?: string): void {
   const transcriptText = recentLines
     .map((line) => `${line.speaker === 'me' ? 'я' : 'вони'}: ${line.text}`)
     .join('\n');
-  const task = customQuestion
-    ? `Моє питання: ${customQuestion}`
-    : 'Підкажи, що мені відповісти на останнє питання чи тему співрозмовника.';
+  const task = customQuestion ? `Моє питання: ${customQuestion}` : defaultTask;
   const prompt = recentLines.length
     ? `Останні репліки дзвінка (я — користувач, вони — співрозмовник):\n${transcriptText}\n\n${task}`
     : task;
 
   try {
     const answerId = activeCall.claudeSession.ask(prompt);
-    const lastTheirLine = recentLines.findLast((line) => line.speaker === 'them');
-    const question = customQuestion ?? lastTheirLine?.text ?? 'Підказка до останніх реплік';
+    const question = customQuestion ?? recentLines.at(-1)?.text ?? 'Підказка до останніх реплік';
     activeCall.answers.set(answerId, { question, timestamp: Date.now(), text: '' });
     sendEvent({ type: 'answer-start', answerId, question });
   } catch (error) {
@@ -359,10 +375,28 @@ function createMainWindow(): void {
   });
   // stays above full-screen Zoom/Meet and on every desktop
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  // clicks outside the panels reach the apps underneath; the renderer turns this off while the pointer is on a panel
+  // clicks outside the panels reach the apps underneath
   mainWindow.setIgnoreMouseEvents(true, { forward: true });
+  // forwarded mouse moves do not reach the renderer reliably (Windows), so main hit-tests the cursor itself
+  let isIgnoringMouse = true;
+  const cursorPoll = setInterval(() => {
+    if (!mainWindow) return;
+    const cursor = screen.getCursorScreenPoint();
+    const bounds = mainWindow.getContentBounds();
+    const x = cursor.x - bounds.x;
+    const y = cursor.y - bounds.y;
+    const isOverPanel = panelRects.some(
+      (rect) => x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height,
+    );
+    if (isOverPanel !== isIgnoringMouse) return;
+    isIgnoringMouse = !isOverPanel;
+    mainWindow.setIgnoreMouseEvents(isIgnoringMouse, { forward: true });
+  }, 50);
   mainWindow.loadFile(join(import.meta.dirname, '../renderer/index.html'));
-  mainWindow.on('closed', () => (mainWindow = undefined));
+  mainWindow.on('closed', () => {
+    clearInterval(cursorPoll);
+    mainWindow = undefined;
+  });
 }
 
 function registerIpcHandlers(): void {
@@ -374,9 +408,9 @@ function registerIpcHandlers(): void {
   ipcMain.on('hide-window', () => mainWindow?.minimize());
   // will-quit stops the call, so the recording is saved
   ipcMain.on('quit-app', () => app.quit());
-  ipcMain.on('set-pointer-over-panel', (_event, isOverPanel: boolean) => {
-    if (isOverPanel === true) mainWindow?.setIgnoreMouseEvents(false);
-    else mainWindow?.setIgnoreMouseEvents(true, { forward: true });
+  ipcMain.on('set-panel-rects', (_event, rects: unknown) => {
+    if (!Array.isArray(rects)) throw new Error('panel rects must be an array');
+    panelRects = rects as PanelRect[];
   });
   ipcMain.on('set-auto-hints', (_event, isEnabled: boolean) => {
     isAutoHintsEnabled = isEnabled === true;
@@ -438,6 +472,12 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => app.quit());
-app.on('will-quit', () => stopCall());
+app.on('will-quit', (event) => {
+  globalShortcut.unregisterAll();
+  if (!activeCall) return;
+  // the recording waits for whisper to finish the queued phrases
+  event.preventDefault();
+  void stopCall().finally(() => app.quit());
+});
 // a plain kill skips will-quit and would leave whisper-server and claude running without a parent
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => app.quit());

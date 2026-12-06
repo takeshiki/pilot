@@ -37,8 +37,8 @@ interface CopilotApi {
   hideWindow(): void;
   /** Ends the call (saving its recording) and closes the app. */
   quitApp(): void;
-  /** The overlay covers the screen: outside its panels clicks must pass through to other apps. */
-  setPointerOverPanel(isOverPanel: boolean): void;
+  /** Visible cards in window coordinates: outside them clicks pass through to other apps. */
+  setPanelRects(rects: PanelRect[]): void;
   /** Without paths a file dialog is opened. */
   addDocuments(paths?: string[]): Promise<void>;
   removeDocument(path: string): void;
@@ -49,4 +49,11 @@ interface CopilotApi {
 
 interface Window {
   readonly copilot: CopilotApi;
+}
+
+interface PanelRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
 }

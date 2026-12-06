@@ -1,6 +1,6 @@
 {
   "name": "open-copilot",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Visible, consent-first AI call assistant on a headless Claude Code session",
   "main": "dist/main/main.js",
   "scripts": {

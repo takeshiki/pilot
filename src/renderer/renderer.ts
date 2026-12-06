@@ -82,6 +82,35 @@ function isScrolledToBottom(list: HTMLElement): boolean {
   return list.scrollHeight - list.scrollTop - list.clientHeight < STICK_TO_BOTTOM_PX;
 }
 
+// set by the user's own scrolling only: a smooth scroll in progress is not at the bottom yet
+const viewsNotFollowingBottom = new Set<HTMLElement>();
+
+function followBottom(view: HTMLElement): void {
+  // the smoothness comes from CSS, so reduced motion turns it off
+  if (!viewsNotFollowingBottom.has(view)) view.scrollTo({ top: view.scrollHeight });
+}
+
+function watchUserScrolling(view: HTMLElement): void {
+  view.addEventListener('wheel', (event) => {
+    if (event.deltaY < 0) viewsNotFollowingBottom.add(view);
+  });
+  view.addEventListener('keydown', (event) => {
+    if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) viewsNotFollowingBottom.add(view);
+  });
+  view.addEventListener('scroll', () => {
+    if (isScrolledToBottom(view)) viewsNotFollowingBottom.delete(view);
+  });
+}
+
+function sendPanelRects(): void {
+  const rects: PanelRect[] = [];
+  for (const panel of document.querySelectorAll<HTMLElement>('.bar, .panel, #status')) {
+    const { x, y, width, height } = panel.getBoundingClientRect();
+    if (width > 0 && height > 0) rects.push({ x, y, width, height });
+  }
+  bridge.setPanelRects(rects);
+}
+
 async function startAudioCapture(): Promise<void> {
   const streams: MediaStream[] = [];
   try {
@@ -148,9 +177,10 @@ function showCallScreen(isActive: boolean): void {
   callToggleButton.setAttribute('aria-label', toggleLabel);
   window.clearInterval(callTimerInterval);
   hintsEmpty.textContent = isActive
-    ? 'Слухаю. Підказки зʼявлятимуться самі, коли співрозмовник поставить питання.'
-    : 'Натисни ▶ — і підказки зʼявлятимуться самі, коли співрозмовник поставить питання.';
+    ? 'Слухаю. Підказки зʼявлятимуться самі в паузах розмови.'
+    : 'Натисни ▶ — і підказки зʼявлятимуться самі в паузах розмови.';
   if (isActive) {
+    viewsNotFollowingBottom.clear();
     hintElements.clear();
     hintsView.replaceChildren(hintsEmpty);
     transcriptView.replaceChildren();
@@ -168,14 +198,13 @@ function showCallScreen(isActive: boolean): void {
 }
 
 function appendTranscriptLine(line: TranscriptLine): void {
-  const shouldFollow = isScrolledToBottom(transcriptView);
   const item = document.createElement('li');
   const speakerLabel = document.createElement('span');
   speakerLabel.className = `speaker speaker-${line.speaker}`;
   speakerLabel.textContent = line.speaker === 'me' ? 'Я' : 'Вони';
   item.append(speakerLabel, line.text);
   transcriptView.append(item);
-  if (shouldFollow) transcriptView.scrollTop = transcriptView.scrollHeight;
+  followBottom(transcriptView);
 }
 
 function appendHint(answerId: number, question: string): void {
@@ -193,8 +222,7 @@ function appendHint(answerId: number, question: string): void {
   item.append(questionLine, answer, note);
   hintsView.append(item);
   hintElements.set(answerId, { item, answer, note });
-  // a new hint always comes into view, like a new chat message
-  item.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  followBottom(hintsView);
 }
 
 function renderDocuments(documents: DocumentSummary[]): void {
@@ -248,14 +276,20 @@ bridge.onEvent((event) => {
     case 'answer-delta': {
       const hint = hintElements.get(event.answerId);
       if (!hint) break;
-      const shouldFollow = isScrolledToBottom(hintsView);
       hint.answer.append(event.text);
-      if (shouldFollow) hintsView.scrollTop = hintsView.scrollHeight;
+      followBottom(hintsView);
       break;
     }
     case 'answer-done': {
       const hint = hintElements.get(event.answerId);
       if (!hint) break;
+      // an auto hint with nothing to add answers exactly "—"
+      if (hint.answer.textContent?.trim() === '—') {
+        hint.item.remove();
+        hintElements.delete(event.answerId);
+        if (hintElements.size === 0) hintsView.append(hintsEmpty);
+        break;
+      }
       hint.item.setAttribute('aria-busy', 'false');
       if (event.outcome === 'cancelled') {
         hint.item.classList.add('is-cancelled');
@@ -291,10 +325,11 @@ callToggleButton.addEventListener('click', async () => {
   }
 });
 
-for (const panel of document.querySelectorAll<HTMLElement>('.bar, .panel')) {
-  panel.addEventListener('mouseenter', () => bridge.setPointerOverPanel(true));
-  panel.addEventListener('mouseleave', () => bridge.setPointerOverPanel(false));
-}
+// hiding a card shrinks it to zero, so its neighbours' moves are caught too
+const panelResizeObserver = new ResizeObserver(sendPanelRects);
+for (const panel of document.querySelectorAll<HTMLElement>('.bar, .panel, #status')) panelResizeObserver.observe(panel);
+window.addEventListener('resize', sendPanelRects);
+for (const { view } of tabs) watchUserScrolling(view);
 for (const { tab, view } of tabs) tab.addEventListener('click', () => selectTab(view));
 byId('ask-button').addEventListener('click', () => bridge.ask());
 byId('hide-window').addEventListener('click', () => bridge.hideWindow());

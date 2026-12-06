@@ -1,10 +1,14 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { appendFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { availableParallelism } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { SAMPLE_RATE } from './phrase-segmenter.js';
 import { encodeWav } from './wav.js';
 
 const SERVER_READY_TIMEOUT_MS = 60_000;
+// phrases still queued at stop are finished so the tail of the call reaches the recording
+const STOP_DRAIN_TIMEOUT_MS = 20_000;
 // whisper.cpp returns no text for input shorter than 1 s, so short replies ("Так.") are padded with silence
 const MIN_TRANSCRIBED_SAMPLES = Math.round(SAMPLE_RATE * 1.1);
 
@@ -14,6 +18,8 @@ export interface WhisperTranscriberOptions {
   readonly language: string;
   /** Silero VAD model: whisper skips non-speech instead of inventing "Дякую." on silence */
   readonly vadModelPath: string;
+  /** One line per phrase: audio length, recognition time, queue depth */
+  readonly logPath: string;
 }
 
 export class WhisperTranscriber {
@@ -22,6 +28,7 @@ export class WhisperTranscriber {
   private serverExitError?: Error;
   private serverStderrTail = '';
   private requestQueue: Promise<unknown> = Promise.resolve();
+  private queuedPhraseCount = 0;
   /** Terms whisper should prefer, e.g. "TF-IDF, XGBoost"; whisper reads only ~224 tokens of it */
   vocabularyPrompt = '';
 
@@ -36,6 +43,7 @@ export class WhisperTranscriber {
       [
         ...['-m', this.options.modelPath, '-l', this.options.language],
         ...['--vad', '--vad-model', this.options.vadModelPath],
+        ...['-t', String(availableParallelism())],
         ...['--host', '127.0.0.1', '--port', String(port)],
       ],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true },
@@ -61,20 +69,35 @@ export class WhisperTranscriber {
       }
       await sleep(200);
     }
-    this.stop();
+    await this.stop();
     throw new Error(`whisper-server was not ready after ${SERVER_READY_TIMEOUT_MS} ms: ${this.serverStderrTail}`);
   }
 
   transcribe(samples: Float32Array): Promise<string> {
     // one request at a time keeps phrases in speaking order
-    const transcription = this.requestQueue.then(() => this.requestTranscription(samples));
+    this.queuedPhraseCount += 1;
+    const transcription = this.requestQueue
+      .then(() => this.requestLoggedTranscription(samples))
+      .finally(() => (this.queuedPhraseCount -= 1));
     this.requestQueue = transcription.catch(() => undefined);
     return transcription;
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
+    await Promise.race([this.requestQueue, sleep(STOP_DRAIN_TIMEOUT_MS, undefined, { ref: false })]);
     this.serverProcess?.kill();
     this.serverProcess = undefined;
+  }
+
+  private async requestLoggedTranscription(samples: Float32Array): Promise<string> {
+    const startedAt = Date.now();
+    const queueDepth = this.queuedPhraseCount;
+    try {
+      return await this.requestTranscription(samples);
+    } finally {
+      const line = `${new Date().toISOString()} audio=${(samples.length / SAMPLE_RATE).toFixed(1)}s recognition=${Date.now() - startedAt}ms queue=${queueDepth}\n`;
+      appendFile(this.options.logPath, line).catch(console.error);
+    }
   }
 
   private async requestTranscription(samples: Float32Array): Promise<string> {
@@ -102,7 +125,6 @@ function padWithSilence(samples: Float32Array): Float32Array {
   padded.set(samples);
   return padded;
 }
-
 
 function findFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {

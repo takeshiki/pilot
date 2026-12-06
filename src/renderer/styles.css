@@ -188,6 +188,10 @@ kbd {
   .wave i {
     animation: none;
   }
+
+  .view {
+    scroll-behavior: auto;
+  }
 }
 
 .toggle {
@@ -262,6 +266,7 @@ kbd {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scroll-behavior: smooth;
   margin: 0;
   padding: 4px 16px 12px;
   list-style: none;
