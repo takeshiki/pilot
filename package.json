@@ -1,6 +1,6 @@
 {
   "name": "open-copilot",
-  "version": "1.0.0",
+  "version": "0.1.6",
   "description": "Visible, consent-first AI call assistant on a headless Claude Code session",
   "main": "dist/main/main.js",
   "scripts": {
@@ -15,6 +15,7 @@
     "files": ["dist/**", "!dist/**/*.test.js", "package.json"],
     "extraResources": [{ "from": "whisper", "to": "whisper" }],
     "directories": { "output": "release" },
+    "publish": { "provider": "github", "owner": "takeshiki", "repo": "pilot" },
     "win": { "target": "nsis" },
     "nsis": {
       "oneClick": false,
@@ -36,6 +37,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^6.5.438"
   }

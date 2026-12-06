@@ -33,6 +33,12 @@ jobs:
           # whisper DLLs link the MSVC runtime dynamically; app-local copies spare users the VC++ Redistributable
           Copy-Item "$env:SystemRoot/System32/msvcp140.dll", "$env:SystemRoot/System32/vcruntime140.dll", "$env:SystemRoot/System32/vcruntime140_1.dll", "$env:SystemRoot/System32/vcomp140.dll" whisper/
           if (-not (Test-Path whisper/whisper-server.exe)) { throw 'whisper-server.exe missing' }
+      - name: Tag must match package.json version (the updater compares versions, not tags)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $packageVersion = (Get-Content package.json | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -ne "v$packageVersion") { throw "tag $env:GITHUB_REF_NAME != package.json v$packageVersion" }
       - run: npx electron-builder --win --publish never
       - uses: actions/upload-artifact@v4
         with:
@@ -44,4 +50,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create $env:GITHUB_REF_NAME release/Copilot-Setup.exe --generate-notes
+        run: gh release create $env:GITHUB_REF_NAME release/Copilot-Setup.exe release/latest.yml release/Copilot-Setup.exe.blockmap --generate-notes

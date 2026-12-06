@@ -1,4 +1,5 @@
 import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, screen, session } from 'electron';
+import electronUpdater from 'electron-updater';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -16,6 +17,7 @@ import {
   quoteForPowerShell,
 } from './windows-setup.js';
 
+const { autoUpdater } = electronUpdater;
 const IS_WINDOWS = process.platform === 'win32';
 // the Windows installer ships whisper-server and downloads the models on first start; the Mac setup is manual
 const IS_WINDOWS_INSTALL = app.isPackaged && IS_WINDOWS;
@@ -395,6 +397,29 @@ function registerIpcHandlers(): void {
   });
 }
 
+function checkForUpdatesWithConsent(): void {
+  autoUpdater.autoDownload = false;
+  autoUpdater.on('update-available', async (update) => {
+    const { response } = await dialog.showMessageBox(mainWindow!, {
+      type: 'question',
+      message: `Доступна версія ${update.version} (у тебе ${app.getVersion()}). Оновити?`,
+      buttons: ['Оновити', 'Пізніше'],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    // «Пізніше» does nothing: the next launch asks again
+    if (response === 0) autoUpdater.downloadUpdate().catch(() => undefined);
+  });
+  autoUpdater.on('download-progress', (progress) => sendStatus(`Оновлення: ${Math.round(progress.percent)}%`));
+  autoUpdater.on('update-downloaded', () => {
+    if (activeCall) sendStatus('Оновлення встановиться після закриття');
+    else autoUpdater.quitAndInstall(true, true);
+  });
+  // promise rejections below are already reported by this listener
+  autoUpdater.on('error', (error) => sendStatus(`Оновлення: ${error.message}`, true));
+  autoUpdater.checkForUpdates().catch(() => undefined);
+}
+
 app.whenReady().then(() => {
   // system audio is taken through Chromium's loopback capture (CoreAudio tap on macOS, WASAPI on Windows)
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
@@ -408,6 +433,7 @@ app.whenReady().then(() => {
   });
   registerIpcHandlers();
   createMainWindow();
+  if (IS_WINDOWS_INSTALL) checkForUpdatesWithConsent();
 });
 
 app.on('window-all-closed', () => app.quit());
