@@ -346,7 +346,7 @@ function createMainWindow(): void {
   const { workArea } = screen.getPrimaryDisplay();
   // a transparent overlay over the whole screen, still an ordinary window: screen sharing shows it (no content protection)
   mainWindow = new BrowserWindow({
-    title: 'Open Copilot',
+    title: 'Pilot',
     ...workArea,
     alwaysOnTop: true,
     frame: false,

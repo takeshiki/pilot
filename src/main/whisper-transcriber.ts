@@ -19,6 +19,7 @@ export interface WhisperTranscriberOptions {
 export class WhisperTranscriber {
   private serverProcess?: ChildProcess;
   private serverUrl = '';
+  private serverExitError?: Error;
   private requestQueue: Promise<unknown> = Promise.resolve();
   /** Terms whisper should prefer, e.g. "TF-IDF, XGBoost"; whisper reads only ~224 tokens of it */
   vocabularyPrompt = '';
@@ -44,13 +45,15 @@ export class WhisperTranscriber {
     serverProcess.stderr?.on('data', (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString()).slice(-2000);
     });
-    let exitError: Error | undefined;
-    serverProcess.on('error', (error) => (exitError = error));
-    serverProcess.on('exit', (code) => (exitError ??= new Error(`whisper-server exited with code ${code}: ${stderrTail}`)));
+    serverProcess.on('error', (error) => (this.serverExitError = error));
+    serverProcess.on(
+      'exit',
+      (code) => (this.serverExitError ??= new Error(`whisper-server exited with code ${code}: ${stderrTail.slice(-500)}`)),
+    );
 
     const deadline = Date.now() + SERVER_READY_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      if (exitError) throw exitError;
+      if (this.serverExitError) throw this.serverExitError;
       try {
         if ((await fetch(this.serverUrl)).ok) return;
       } catch {
@@ -80,7 +83,10 @@ export class WhisperTranscriber {
     form.append('response_format', 'json');
     form.append('temperature', '0');
     if (this.vocabularyPrompt) form.append('prompt', this.vocabularyPrompt);
-    const response = await fetch(`${this.serverUrl}/inference`, { method: 'POST', body: form });
+    // a bare "fetch failed" hides why the server died
+    const response = await fetch(`${this.serverUrl}/inference`, { method: 'POST', body: form }).catch((error: Error) => {
+      throw this.serverExitError ?? error;
+    });
     if (!response.ok) throw new Error(`whisper-server answered ${response.status}: ${await response.text()}`);
     const { text } = (await response.json()) as { text: string };
     // segments come one per line

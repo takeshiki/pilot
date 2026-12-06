@@ -42,12 +42,12 @@ jobs:
       - run: npx electron-builder --win --publish never
       - uses: actions/upload-artifact@v4
         with:
-          name: Copilot-Setup
-          path: release/Copilot-Setup.exe
+          name: Pilot-Setup
+          path: release/Pilot-Setup.exe
           if-no-files-found: error
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create $env:GITHUB_REF_NAME release/Copilot-Setup.exe release/latest.yml release/Copilot-Setup.exe.blockmap --generate-notes
+        run: gh release create $env:GITHUB_REF_NAME release/Pilot-Setup.exe release/latest.yml release/Pilot-Setup.exe.blockmap --generate-notes
