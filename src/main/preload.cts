@@ -12,6 +12,7 @@ const copilotApi: CopilotApi = {
   addDocuments: (paths) => ipcRenderer.invoke('add-documents', paths),
   removeDocument: (path) => ipcRenderer.send('remove-document', path),
   sendAudioFrames: (speaker, samples) => ipcRenderer.send('audio-frames', speaker, samples),
+  log: (message) => ipcRenderer.send('log', message),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   onEvent: (listener) => {
     ipcRenderer.on('copilot-event', (_ipcEvent, event: CopilotEvent) => listener(event));

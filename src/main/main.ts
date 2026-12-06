@@ -3,12 +3,13 @@ import electronUpdater from 'electron-updater';
 import { execFile } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { promisify } from 'node:util';
-import { homedir } from 'node:os';
+import { availableParallelism, homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { CallRecording, type RecordedAnswer } from './call-recording.js';
 import { ClaudeSession } from './claude-session.js';
 import { extractDocumentText, extractVocabularyTerms, SUPPORTED_DOCUMENT_EXTENSIONS } from './documents.js';
-import { PhraseSegmenter } from './phrase-segmenter.js';
+import { getLogFilePath, log, openLogFile } from './app-log.js';
+import { PhraseSegmenter, rootMeanSquare, SAMPLE_RATE, SPEECH_RMS_THRESHOLD } from './phrase-segmenter.js';
 import { isWhisperHallucination } from './transcript-phrases.js';
 import { WhisperTranscriber } from './whisper-transcriber.js';
 import {
@@ -20,6 +21,8 @@ import {
 } from './windows-setup.js';
 
 const { autoUpdater } = electronUpdater;
+mkdirSync(app.getPath('userData'), { recursive: true });
+openLogFile(join(app.getPath('userData'), 'pilot.log'));
 const IS_WINDOWS = process.platform === 'win32';
 // the Windows installer ships whisper-server and downloads the models on first start; the Mac setup is manual
 const IS_WINDOWS_INSTALL = app.isPackaged && IS_WINDOWS;
@@ -99,13 +102,15 @@ function sendEvent(event: CopilotEvent): void {
 }
 
 function sendStatus(message: string, isError = false): void {
-  if (isError) console.error(message);
-  sendEvent({ type: 'status', message, isError });
+  log(`status${isError ? ' ERROR' : ''}: ${message}`);
+  sendEvent({ type: 'status', message: isError ? `${message} · лог: ${getLogFilePath()}` : message, isError });
 }
 
 // the owner asks every participant for consent out loud before pressing ▶ (see PLAN.md)
 async function startCall(): Promise<void> {
   if (activeCall) return;
+  const startedAt = Date.now();
+  log('call starting');
   const claudePath = resolveClaudePath();
   if (IS_WINDOWS_INSTALL) await downloadModelsIfMissing();
   if (activeCall) return;
@@ -116,9 +121,11 @@ async function startCall(): Promise<void> {
   try {
     transcriber = await startTranscriber();
   } catch (error) {
+    log(`call failed to start: ${(error as Error).message}`);
     claudeSession.stop();
     throw error;
   }
+  log(`call started in ${Date.now() - startedAt} ms`);
 
   activeCall = {
     transcriber,
@@ -171,10 +178,29 @@ function createTranscriber(serverPath: string): WhisperTranscriber {
     modelPath: WHISPER_MODEL_PATH,
     language: 'uk',
     vadModelPath: WHISPER_VAD_MODEL_PATH,
-    logPath: join(app.getPath('userData'), 'whisper.log'),
   });
   transcriber.vocabularyPrompt = buildVocabularyPrompt();
   return transcriber;
+}
+
+const AUDIO_LEVEL_LOG_INTERVAL_MS = 10_000;
+const audioLevels: Record<TranscriptSpeaker, { seconds: number; peakRms: number }> = {
+  me: { seconds: 0, peakRms: 0 },
+  them: { seconds: 0, peakRms: 0 },
+};
+let audioLevelsLoggedAt = Date.now();
+
+// shows whether audio arrives at all and whether it is loud enough for the segmenter to hear speech
+function logAudioLevel(speaker: TranscriptSpeaker, samples: Float32Array): void {
+  audioLevels[speaker].seconds += samples.length / SAMPLE_RATE;
+  audioLevels[speaker].peakRms = Math.max(audioLevels[speaker].peakRms, rootMeanSquare(samples));
+  if (Date.now() - audioLevelsLoggedAt < AUDIO_LEVEL_LOG_INTERVAL_MS) return;
+  audioLevelsLoggedAt = Date.now();
+  const levels = (['me', 'them'] as const).map(
+    (name) => `${name} ${audioLevels[name].seconds.toFixed(1)}s peakRms=${audioLevels[name].peakRms.toFixed(4)}`,
+  );
+  log(`audio last ${AUDIO_LEVEL_LOG_INTERVAL_MS / 1000} s: ${levels.join(', ')} (speech above ${SPEECH_RMS_THRESHOLD})`);
+  for (const level of Object.values(audioLevels)) Object.assign(level, { seconds: 0, peakRms: 0 });
 }
 
 function hasNvidiaDriver(): boolean {
@@ -183,9 +209,12 @@ function hasNvidiaDriver(): boolean {
 
 async function prepareCudaWhisper(): Promise<void> {
   if (existsSync(CUDA_WHISPER_SERVER_PATH)) return;
+  const startedAt = Date.now();
+  log('CUDA whisper: downloading');
   await downloadFileIfMissing(CUDA_WHISPER_DOWNLOAD.url, CUDA_WHISPER_DOWNLOAD.path, CUDA_WHISPER_DOWNLOAD.sha256, (percent) => {
     if (percent % 10 === 0) sendStatus(`Завантаження прискорення для відеокарти: ${percent}%`);
   });
+  log(`CUDA whisper: downloaded in ${Date.now() - startedAt} ms, extracting`);
   // extracted next to the target and renamed, so a half-extracted folder is never taken for a ready one
   const extractingDirectory = `${CUDA_WHISPER_DIRECTORY}.part`;
   rmSync(extractingDirectory, { recursive: true, force: true });
@@ -240,15 +269,19 @@ function startClaudeSession(claudePath: string): ClaudeSession {
   });
   claudeSession.on('delta', (answerId, text) => {
     const recordedAnswer = activeCall?.answers.get(answerId);
+    if (recordedAnswer?.text === '') log(`answer ${answerId}: first text after ${Date.now() - recordedAnswer.timestamp} ms`);
     if (recordedAnswer) recordedAnswer.text += text;
     sendEvent({ type: 'answer-delta', answerId, text });
   });
   claudeSession.on('done', (answerId, outcome, errorText) => {
     const recordedAnswer = activeCall?.answers.get(answerId);
+    const elapsed = recordedAnswer ? `${Date.now() - recordedAnswer.timestamp} ms` : 'unknown time';
+    log(`answer ${answerId}: ${outcome} after ${elapsed}${errorText ? `: ${errorText}` : ''}`);
     if (recordedAnswer) recordedAnswer.outcome = outcome;
     sendEvent({ type: 'answer-done', answerId, outcome, errorText });
   });
   claudeSession.on('crashed', (errorText) => {
+    log(`claude crashed after ${Date.now() - startedAt} ms: ${errorText}`);
     // without activeCall the call is still starting (stop() never emits crashed), and a login failure lands here
     if (activeCall && activeCall.claudeSession !== claudeSession) return;
     if (!activeCall || Date.now() - startedAt < MIN_CLAUDE_UPTIME_FOR_RESTART_MS) {
@@ -288,9 +321,13 @@ function transcribePhrase(speaker: TranscriptSpeaker, phrase: Float32Array): voi
   // after stop the recognized tail still belongs to this call's recording, even if a new call has started
   const callTranscriptLines = transcriptLines;
   call.transcriber
-    .transcribe(phrase)
+    .transcribe(phrase, speaker)
     .then((text) => {
-      if (text === '' || isWhisperHallucination(text)) return;
+      if (text === '') return;
+      if (isWhisperHallucination(text)) {
+        log(`phrase ${speaker} dropped as a whisper phantom: "${text}"`);
+        return;
+      }
       const line: TranscriptLine = { speaker, text, timestamp };
       callTranscriptLines.push(line);
       if (activeCall && activeCall !== call) return;
@@ -336,6 +373,7 @@ function askAssistant(customQuestion?: string, defaultTask = MANUAL_HINT_TASK): 
   try {
     const answerId = activeCall.claudeSession.ask(prompt);
     const question = customQuestion ?? recentLines.at(-1)?.text ?? 'Підказка до останніх реплік';
+    log(`answer ${answerId}: asked (${customQuestion ? 'typed' : defaultTask === AUTO_HINT_TASK ? 'auto' : 'shortcut'}) about "${question}"`);
     activeCall.answers.set(answerId, { question, timestamp: Date.now(), text: '' });
     sendEvent({ type: 'answer-start', answerId, question });
   } catch (error) {
@@ -470,12 +508,14 @@ function registerIpcHandlers(): void {
   ipcMain.on('remove-document', (_event, path: string) => {
     if (documents.delete(path)) onDocumentsChanged();
   });
+  ipcMain.on('log', (_event, message: unknown) => log(`renderer: ${String(message)}`));
   ipcMain.on('audio-frames', (_event, speaker: TranscriptSpeaker, samples: unknown) => {
     if (!(samples instanceof Float32Array)) throw new Error('audio frames must be a Float32Array');
     if (speaker !== 'me' && speaker !== 'them') throw new Error(`unknown speaker ${String(speaker)}`);
     if (!activeCall) return;
     activeCall.recording.appendAudio(speaker, samples);
     activeCall.segmenters[speaker].push(samples);
+    logAudioLevel(speaker, samples);
   });
 }
 
@@ -515,6 +555,12 @@ app.whenReady().then(() => {
   });
   registerIpcHandlers();
   createMainWindow();
+  log(
+    `Pilot ${app.getVersion()} ${process.platform}/${process.arch} packaged=${app.isPackaged} cpus=${availableParallelism()}` +
+      ` whisper=${WHISPER_SERVER_PATH} model=${existsSync(WHISPER_MODEL_PATH) ? 'present' : 'missing'}` +
+      ` vad=${existsSync(WHISPER_VAD_MODEL_PATH) ? 'present' : 'missing'} claudeModel=${CLAUDE_MODEL}` +
+      (IS_WINDOWS ? ` nvidiaDriver=${hasNvidiaDriver()} cudaWhisper=${existsSync(CUDA_WHISPER_SERVER_PATH) ? 'ready' : 'missing'}` : ''),
+  );
   if (IS_WINDOWS_INSTALL) checkForUpdatesWithConsent();
   if (IS_WINDOWS_INSTALL && hasNvidiaDriver()) {
     prepareCudaWhisper().catch((error: Error) => sendStatus(`Прискорення для відеокарти: ${error.message}`, true));

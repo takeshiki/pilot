@@ -132,6 +132,14 @@ async function startAudioCapture(): Promise<void> {
     URL.revokeObjectURL(workletUrl);
     connectSpeaker(audioContext, microphoneStream, 'me');
     connectSpeaker(audioContext, displayStream, 'them');
+    const describeTracks = (stream: MediaStream) =>
+      stream
+        .getAudioTracks()
+        .map((track) => `"${track.label}" ${track.readyState}${track.muted ? ' muted' : ''}`)
+        .join(', ');
+    bridge.log(
+      `audio capture: mic ${describeTracks(microphoneStream)}; system ${describeTracks(displayStream)}; context ${audioContext.sampleRate} Hz ${audioContext.state}`,
+    );
   } catch (error) {
     for (const stream of streams) for (const track of stream.getTracks()) track.stop();
     audioCapture = undefined;
@@ -311,6 +319,7 @@ callToggleButton.addEventListener('click', async () => {
     await startAudioCapture();
     showStatus('');
   } catch (error) {
+    bridge.log(`call start failed: ${errorMessage(error)}`);
     await bridge.stopCall();
     showStatus(errorMessage(error), true);
   } finally {

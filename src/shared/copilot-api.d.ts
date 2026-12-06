@@ -43,6 +43,8 @@ interface CopilotApi {
   addDocuments(paths?: string[]): Promise<void>;
   removeDocument(path: string): void;
   sendAudioFrames(speaker: TranscriptSpeaker, samples: Float32Array): void;
+  /** Writes a line to the app log file (pilot.log) */
+  log(message: string): void;
   getPathForFile(file: File): string;
   onEvent(listener: (event: CopilotEvent) => void): void;
 }

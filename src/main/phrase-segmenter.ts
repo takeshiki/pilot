@@ -6,7 +6,7 @@ const END_SILENCE_WINDOWS = 27; // ~800 ms of silence closes a phrase: shorter c
 const MIN_SPEECH_WINDOWS = 8; // ~250 ms of speech, shorter blips are dropped
 const MAX_PHRASE_WINDOWS = Math.ceil((SAMPLE_RATE * 10) / WINDOW_SAMPLES); // long monologues are cut so each phrase transcribes fast
 // shortcut: fixed RMS threshold, switch to a VAD model (silero) if a noisy mic keeps phrases open
-const SPEECH_RMS_THRESHOLD = 0.01;
+export const SPEECH_RMS_THRESHOLD = 0.01;
 
 interface AudioWindow {
   readonly samples: Float32Array;
@@ -93,7 +93,7 @@ export class PhraseSegmenter {
   }
 }
 
-function rootMeanSquare(samples: Float32Array): number {
+export function rootMeanSquare(samples: Float32Array): number {
   let sumOfSquares = 0;
   for (const sample of samples) sumOfSquares += sample * sample;
   return Math.sqrt(sumOfSquares / samples.length);

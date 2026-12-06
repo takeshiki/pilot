@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { appendFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { availableParallelism } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { SAMPLE_RATE } from './phrase-segmenter.js';
+import { log } from './app-log.js';
+import { rootMeanSquare, SAMPLE_RATE } from './phrase-segmenter.js';
 import { encodeWav } from './wav.js';
 
 const SERVER_READY_TIMEOUT_MS = 60_000;
@@ -18,9 +18,10 @@ export interface WhisperTranscriberOptions {
   readonly language: string;
   /** Silero VAD model: whisper skips non-speech instead of inventing "Дякую." on silence */
   readonly vadModelPath: string;
-  /** One line per phrase: audio length, recognition time, queue depth */
-  readonly logPath: string;
 }
+
+// whisper-server prints its backend (CUDA, Metal, CPU features) and model loading on start
+const STARTUP_LINES_WORTH_LOGGING = /cuda|gpu|metal|vulkan|backend|device|system_info|error|fail|warn|vad|model size|loading/i;
 
 export class WhisperTranscriber {
   private serverProcess?: ChildProcess;
@@ -50,20 +51,33 @@ export class WhisperTranscriber {
     );
     this.serverProcess = serverProcess;
 
+    log(`whisper-server starting: ${this.options.serverPath} threads=${availableParallelism()} model=${this.options.modelPath}`);
+    const startedAt = Date.now();
+    let startupOutput = '';
     serverProcess.stderr?.on('data', (chunk: Buffer) => {
-      this.serverStderrTail = (this.serverStderrTail + chunk.toString()).slice(-2000);
+      const text = chunk.toString();
+      this.serverStderrTail = (this.serverStderrTail + text).slice(-2000);
+      if (startupOutput.length < 50_000) startupOutput += text;
     });
     serverProcess.on('error', (error) => (this.serverExitError = error));
-    serverProcess.on(
-      'exit',
-      (code) => (this.serverExitError ??= new Error(`whisper-server exited with code ${code}: ${this.serverStderrTail.slice(-500)}`)),
-    );
+    serverProcess.on('exit', (code) => {
+      log(`whisper-server exited with code ${code}; last output: ${this.serverStderrTail.slice(-800)}`);
+      this.serverExitError ??= new Error(`whisper-server exited with code ${code}: ${this.serverStderrTail.slice(-500)}`);
+    });
 
     const deadline = Date.now() + SERVER_READY_TIMEOUT_MS;
     while (Date.now() < deadline) {
       if (this.serverExitError) throw this.serverExitError;
       try {
-        if ((await fetch(this.serverUrl)).ok) return;
+        if ((await fetch(this.serverUrl)).ok) {
+          const startupDetails = startupOutput
+            .split('\n')
+            .filter((line) => STARTUP_LINES_WORTH_LOGGING.test(line) && !line.includes("compiled '"))
+            .slice(0, 40)
+            .join('\n  ');
+          log(`whisper-server ready in ${Date.now() - startedAt} ms:\n  ${startupDetails}`);
+          return;
+        }
       } catch {
         // the server listens only after the model is loaded
       }
@@ -73,30 +87,39 @@ export class WhisperTranscriber {
     throw new Error(`whisper-server was not ready after ${SERVER_READY_TIMEOUT_MS} ms: ${this.serverStderrTail}`);
   }
 
-  transcribe(samples: Float32Array): Promise<string> {
+  /** `label` names the phrase in the log, e.g. the speaker */
+  transcribe(samples: Float32Array, label: string): Promise<string> {
     // one request at a time keeps phrases in speaking order
     this.queuedPhraseCount += 1;
+    const queuedAt = Date.now();
     const transcription = this.requestQueue
-      .then(() => this.requestLoggedTranscription(samples))
+      .then(() => this.requestLoggedTranscription(samples, label, queuedAt))
       .finally(() => (this.queuedPhraseCount -= 1));
     this.requestQueue = transcription.catch(() => undefined);
     return transcription;
   }
 
   async stop(): Promise<void> {
+    const startedAt = Date.now();
+    const pendingPhraseCount = this.queuedPhraseCount;
     await Promise.race([this.requestQueue, sleep(STOP_DRAIN_TIMEOUT_MS, undefined, { ref: false })]);
+    log(`whisper-server stopping: drained ${pendingPhraseCount} queued phrases in ${Date.now() - startedAt} ms, ${this.queuedPhraseCount} left unrecognized`);
     this.serverProcess?.kill();
     this.serverProcess = undefined;
   }
 
-  private async requestLoggedTranscription(samples: Float32Array): Promise<string> {
+  private async requestLoggedTranscription(samples: Float32Array, label: string, queuedAt: number): Promise<string> {
     const startedAt = Date.now();
-    const queueDepth = this.queuedPhraseCount;
+    const timing = `${label} audio=${(samples.length / SAMPLE_RATE).toFixed(1)}s rms=${rootMeanSquare(samples).toFixed(4)} waited=${startedAt - queuedAt}ms queue=${this.queuedPhraseCount}`;
     try {
-      return await this.requestTranscription(samples);
-    } finally {
-      const line = `${new Date().toISOString()} audio=${(samples.length / SAMPLE_RATE).toFixed(1)}s recognition=${Date.now() - startedAt}ms queue=${queueDepth}\n`;
-      appendFile(this.options.logPath, line).catch(console.error);
+      const text = await this.requestTranscription(samples);
+      // an empty result usually means VAD found no speech; whisper's own output says why
+      const details = text ? `text="${text}"` : `text=<empty>; whisper: ${this.serverStderrTail.slice(-300).replace(/\s+/g, ' ')}`;
+      log(`phrase ${timing} recognition=${Date.now() - startedAt}ms ${details}`);
+      return text;
+    } catch (error) {
+      log(`phrase ${timing} recognition=${Date.now() - startedAt}ms error=${(error as Error).message}`);
+      throw error;
     }
   }
 
