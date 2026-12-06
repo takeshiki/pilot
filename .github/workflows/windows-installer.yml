@@ -11,7 +11,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (actions/checkout can't fetch SHA-256 repos)
+        run: |
+          git init --object-format=sha256 .
+          git fetch --depth=1 https://github.com/${{ github.repository }} ${{ github.ref }}
+          git checkout FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
           node-version: 22
