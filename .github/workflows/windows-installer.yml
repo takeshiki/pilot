@@ -1,0 +1,32 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Bundle whisper-server (v1.9.6 has no Windows zip)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip -OutFile whisper.zip
+          Expand-Archive whisper.zip -DestinationPath whisper-zip
+          New-Item -ItemType Directory -Force whisper | Out-Null
+          Copy-Item whisper-zip/Release/whisper-server.exe, whisper-zip/Release/*.dll whisper/
+          if (-not (Test-Path whisper/whisper-server.exe)) { throw 'whisper-server.exe missing' }
+      - run: npx electron-builder --win --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Copilot-Setup
+          path: release/Copilot-Setup.exe
+          if-no-files-found: error

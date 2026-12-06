@@ -6,16 +6,33 @@
   "scripts": {
     "build": "tsc -p . && tsc -p src/renderer && node -e \"for (const file of ['index.html', 'styles.css']) require('fs').cpSync('src/renderer/' + file, 'dist/renderer/' + file)\"",
     "start": "npm run build && electron .",
-    "test": "npm run build && node --test 'dist/main/**/*.test.js'"
+    "test": "npm run build && node --test 'dist/main/**/*.test.js'",
+    "dist:win": "npm run build && electron-builder --win --publish never"
+  },
+  "build": {
+    "appId": "com.takeshiki.copilot",
+    "productName": "Copilot",
+    "files": ["dist/**", "!dist/**/*.test.js", "package.json"],
+    "extraResources": [{ "from": "whisper", "to": "whisper" }],
+    "directories": { "output": "release" },
+    "win": { "target": "nsis" },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "Copilot-Setup.${ext}"
+    }
   },
   "keywords": [],
-  "author": "",
+  "author": "takeshiki",
   "license": "ISC",
   "type": "module",
   "private": true,
   "devDependencies": {
     "@types/node": "^26.6.11",
     "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
     "typescript": "^7.0.2"
   },
   "dependencies": {

@@ -36,7 +36,7 @@ export class WhisperTranscriber {
         ...['--vad', '--vad-model', this.options.vadModelPath],
         ...['--host', '127.0.0.1', '--port', String(port)],
       ],
-      { stdio: ['ignore', 'ignore', 'pipe'] },
+      { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true },
     );
     this.serverProcess = serverProcess;
 

@@ -8,3 +8,5 @@ spike/documents/
 .DS_Store
 .env*
 *.log
+release/
+whisper/

@@ -17,6 +17,7 @@ interface ClaudeSessionEvents {
 }
 
 export interface ClaudeSessionOptions {
+  readonly claudePath: string;
   readonly model: string;
   readonly systemPromptPath: string;
   readonly workingDirectory: string;
@@ -35,7 +36,7 @@ export class ClaudeSession extends EventEmitter<ClaudeSessionEvents> {
 
   start(): void {
     const claudeProcess = spawn(
-      'claude',
+      this.options.claudePath,
       [
         '-p',
         '--input-format', 'stream-json',
@@ -48,7 +49,7 @@ export class ClaudeSession extends EventEmitter<ClaudeSessionEvents> {
         '--setting-sources', '',
         '--model', this.options.model,
       ],
-      { cwd: this.options.workingDirectory },
+      { cwd: this.options.workingDirectory, windowsHide: true },
     );
     this.claudeProcess = claudeProcess;
 

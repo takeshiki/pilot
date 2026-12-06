@@ -8,14 +8,33 @@ import { extractDocumentText, extractVocabularyTerms, SUPPORTED_DOCUMENT_EXTENSI
 import { PhraseSegmenter } from './phrase-segmenter.js';
 import { isQuestion, isWhisperHallucination } from './transcript-phrases.js';
 import { WhisperTranscriber } from './whisper-transcriber.js';
+import {
+  CLAUDE_INSTALL_COMMAND,
+  downloadFileIfMissing,
+  findClaudeExecutable,
+  openPowerShellWindow,
+  quoteForPowerShell,
+} from './windows-setup.js';
 
+const IS_WINDOWS = process.platform === 'win32';
+// the Windows installer ships whisper-server and downloads the models on first start; the Mac setup is manual
+const IS_WINDOWS_INSTALL = app.isPackaged && IS_WINDOWS;
+const MODELS_DIRECTORY = IS_WINDOWS_INSTALL
+  ? join(app.getPath('userData'), 'models')
+  : join(homedir(), '.local/share/whisper');
 const CLAUDE_MODEL = process.env.OPEN_COPILOT_CLAUDE_MODEL ?? 'haiku';
-const WHISPER_SERVER_PATH = process.env.OPEN_COPILOT_WHISPER_SERVER ?? 'whisper-server';
+const WHISPER_SERVER_PATH =
+  process.env.OPEN_COPILOT_WHISPER_SERVER ??
+  (IS_WINDOWS_INSTALL ? join(process.resourcesPath, 'whisper', 'whisper-server.exe') : 'whisper-server');
 // on the owner's live voice large-v3-turbo kept English tech terms that medium garbled (see PLAN.md)
 const WHISPER_MODEL_PATH =
-  process.env.OPEN_COPILOT_WHISPER_MODEL ?? join(homedir(), '.local/share/whisper/ggml-large-v3-turbo.bin');
+  process.env.OPEN_COPILOT_WHISPER_MODEL ?? join(MODELS_DIRECTORY, 'ggml-large-v3-turbo.bin');
 const WHISPER_VAD_MODEL_PATH =
-  process.env.OPEN_COPILOT_WHISPER_VAD_MODEL ?? join(homedir(), '.local/share/whisper/ggml-silero-v5.1.2.bin');
+  process.env.OPEN_COPILOT_WHISPER_VAD_MODEL ?? join(MODELS_DIRECTORY, 'ggml-silero-v5.1.2.bin');
+const MODEL_DOWNLOADS = [
+  { url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin', path: WHISPER_MODEL_PATH },
+  { url: 'https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin', path: WHISPER_VAD_MODEL_PATH },
+];
 const TRANSCRIPT_WINDOW_FOR_QUESTION_MS = 2 * 60_000;
 // ~50k tokens: a bigger context slows down every answer
 const MAX_DOCUMENT_CHARACTERS = 150_000;
@@ -41,8 +60,8 @@ interface ActiveCall {
   readonly recording: CallRecording;
   readonly answers: Map<number, RecordedAnswer>;
   autoHintTimer?: NodeJS.Timeout;
+  readonly claudePath: string;
   claudeSession: ClaudeSession;
-  claudeStartedAt: number;
 }
 
 let mainWindow: BrowserWindow | undefined;
@@ -63,6 +82,9 @@ function sendStatus(message: string, isError = false): void {
 // the owner asks every participant for consent out loud before pressing ▶ (see PLAN.md)
 async function startCall(): Promise<void> {
   if (activeCall) return;
+  const claudePath = resolveClaudePath();
+  if (IS_WINDOWS_INSTALL) await downloadModelsIfMissing();
+  if (activeCall) return;
 
   transcriptLines = [];
   const transcriber = new WhisperTranscriber({
@@ -72,7 +94,7 @@ async function startCall(): Promise<void> {
     vadModelPath: WHISPER_VAD_MODEL_PATH,
   });
   transcriber.vocabularyPrompt = buildVocabularyPrompt();
-  const claudeSession = startClaudeSession();
+  const claudeSession = startClaudeSession(claudePath);
   try {
     await transcriber.start();
   } catch (error) {
@@ -82,8 +104,8 @@ async function startCall(): Promise<void> {
 
   activeCall = {
     transcriber,
+    claudePath,
     claudeSession,
-    claudeStartedAt: Date.now(),
     recording: new CallRecording(join(app.getPath('documents'), 'open-copilot', 'sessions')),
     answers: new Map(),
     segmenters: {
@@ -108,13 +130,37 @@ function stopCall(): void {
   sendStatus(`Запис збережено: ${recording.directory}`);
 }
 
-function startClaudeSession(): ClaudeSession {
+function resolveClaudePath(): string {
+  if (!IS_WINDOWS) return 'claude';
+  const claudePath = findClaudeExecutable(homedir(), process.env.PATH ?? '');
+  if (claudePath) return claudePath;
+  openPowerShellWindow(`${CLAUDE_INSTALL_COMMAND}; & "$env:USERPROFILE\\.local\\bin\\claude.exe"`);
+  throw new Error('Claude Code не встановлено: завершіть встановлення і вхід у вікні PowerShell, потім почніть дзвінок знову');
+}
+
+let modelDownload: Promise<void> | undefined;
+
+// one shared download: a second ▶ press while it runs waits for the same one instead of writing the same .part file
+function downloadModelsIfMissing(): Promise<void> {
+  modelDownload ??= (async () => {
+    for (const model of MODEL_DOWNLOADS) {
+      await downloadFileIfMissing(model.url, model.path, (percent) =>
+        sendStatus(`Завантаження моделі ${basename(model.path)}: ${percent}%`),
+      );
+    }
+  })().finally(() => (modelDownload = undefined));
+  return modelDownload;
+}
+
+function startClaudeSession(claudePath: string): ClaudeSession {
+  const startedAt = Date.now();
   const sessionDirectory = join(app.getPath('userData'), 'claude-session');
   mkdirSync(sessionDirectory, { recursive: true });
   const systemPromptPath = join(sessionDirectory, 'system-prompt.md');
   writeFileSync(systemPromptPath, buildSystemPrompt());
 
   const claudeSession = new ClaudeSession({
+    claudePath,
     model: CLAUDE_MODEL,
     systemPromptPath,
     workingDirectory: sessionDirectory,
@@ -130,8 +176,14 @@ function startClaudeSession(): ClaudeSession {
     sendEvent({ type: 'answer-done', answerId, outcome, errorText });
   });
   claudeSession.on('crashed', (errorText) => {
-    if (!activeCall || activeCall.claudeSession !== claudeSession) return;
-    if (Date.now() - activeCall.claudeStartedAt < MIN_CLAUDE_UPTIME_FOR_RESTART_MS) {
+    // without activeCall the call is still starting (stop() never emits crashed), and a login failure lands here
+    if (activeCall && activeCall.claudeSession !== claudeSession) return;
+    if (!activeCall || Date.now() - startedAt < MIN_CLAUDE_UPTIME_FOR_RESTART_MS) {
+      if (IS_WINDOWS) {
+        openPowerShellWindow(`& ${quoteForPowerShell(claudePath)}`);
+        sendStatus('Claude не запустився: увійдіть у вікні PowerShell і почніть дзвінок знову', true);
+        return;
+      }
       sendStatus(`Claude не працює, підказки недоступні: ${errorText}`, true);
       return;
     }
@@ -145,8 +197,7 @@ function startClaudeSession(): ClaudeSession {
 function restartClaudeSession(): void {
   if (!activeCall) return;
   activeCall.claudeSession.stop();
-  activeCall.claudeSession = startClaudeSession();
-  activeCall.claudeStartedAt = Date.now();
+  activeCall.claudeSession = startClaudeSession(activeCall.claudePath);
 }
 
 function buildSystemPrompt(): string {
