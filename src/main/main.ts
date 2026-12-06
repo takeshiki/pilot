@@ -32,8 +32,16 @@ const WHISPER_MODEL_PATH =
 const WHISPER_VAD_MODEL_PATH =
   process.env.OPEN_COPILOT_WHISPER_VAD_MODEL ?? join(MODELS_DIRECTORY, 'ggml-silero-v5.1.2.bin');
 const MODEL_DOWNLOADS = [
-  { url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin', path: WHISPER_MODEL_PATH },
-  { url: 'https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin', path: WHISPER_VAD_MODEL_PATH },
+  {
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin',
+    sha256: '1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69',
+    path: WHISPER_MODEL_PATH,
+  },
+  {
+    url: 'https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin',
+    sha256: '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf',
+    path: WHISPER_VAD_MODEL_PATH,
+  },
 ];
 const TRANSCRIPT_WINDOW_FOR_QUESTION_MS = 2 * 60_000;
 // ~50k tokens: a bigger context slows down every answer
@@ -144,7 +152,7 @@ let modelDownload: Promise<void> | undefined;
 function downloadModelsIfMissing(): Promise<void> {
   modelDownload ??= (async () => {
     for (const model of MODEL_DOWNLOADS) {
-      await downloadFileIfMissing(model.url, model.path, (percent) =>
+      await downloadFileIfMissing(model.url, model.path, model.sha256, (percent) =>
         sendStatus(`Завантаження моделі ${basename(model.path)}: ${percent}%`),
       );
     }

@@ -20,6 +20,7 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip -OutFile whisper.zip
+          if ((Get-FileHash whisper.zip -Algorithm SHA256).Hash -ne '49DCC16DE826F20BD53D44F947A1AE49DFA81F86CAD67A64D80820CB192D674A') { throw 'whisper.zip SHA-256 mismatch' }
           Expand-Archive whisper.zip -DestinationPath whisper-zip
           New-Item -ItemType Directory -Force whisper | Out-Null
           Copy-Item whisper-zip/Release/whisper-server.exe, whisper-zip/Release/*.dll whisper/
