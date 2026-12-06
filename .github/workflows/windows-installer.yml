@@ -30,6 +30,8 @@ jobs:
           Expand-Archive whisper.zip -DestinationPath whisper-zip
           New-Item -ItemType Directory -Force whisper | Out-Null
           Copy-Item whisper-zip/Release/whisper-server.exe, whisper-zip/Release/*.dll whisper/
+          # whisper DLLs link the MSVC runtime dynamically; app-local copies spare users the VC++ Redistributable
+          Copy-Item "$env:SystemRoot/System32/msvcp140.dll", "$env:SystemRoot/System32/vcruntime140.dll", "$env:SystemRoot/System32/vcruntime140_1.dll", "$env:SystemRoot/System32/vcomp140.dll" whisper/
           if (-not (Test-Path whisper/whisper-server.exe)) { throw 'whisper-server.exe missing' }
       - run: npx electron-builder --win --publish never
       - uses: actions/upload-artifact@v4
