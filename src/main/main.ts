@@ -63,8 +63,8 @@ const TRANSCRIPT_WINDOW_FOR_QUESTION_MS = 2 * 60_000;
 const MAX_DOCUMENT_CHARACTERS = 150_000;
 // a crash right after start (not logged in, bad model) must not turn into a restart loop
 const MIN_CLAUDE_UPTIME_FOR_RESTART_MS = 10_000;
-// a thought often spans several phrases: the hint waits until everyone has been quiet this long
-const AUTO_HINT_PAUSE_MS = 2000;
+// a recognized phrase already ends with 0.8 s of silence plus recognition time; this only merges a phrase arriving right after
+const AUTO_HINT_PAUSE_MS = 500;
 const AUTO_HINT_TASK =
   'Якщо в останніх репліках є питання, підкажи відповідь. Інакше дай корисне доповнення до сказаного: факт з документів, аргумент або уточнювальне питання.';
 const MANUAL_HINT_TASK = 'Підкажи, що мені відповісти на останнє питання чи тему співрозмовника.';

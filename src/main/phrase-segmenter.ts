@@ -4,7 +4,7 @@ const WINDOW_SAMPLES = 480; // 30 ms
 const PRE_ROLL_WINDOWS = 10; // 300 ms kept before speech starts, so the first syllable is not cut
 const END_SILENCE_WINDOWS = 27; // ~800 ms of silence closes a phrase: shorter cut words apart and whisper lost their context
 const MIN_SPEECH_WINDOWS = 8; // ~250 ms of speech, shorter blips are dropped
-const MAX_PHRASE_WINDOWS = Math.ceil((SAMPLE_RATE * 10) / WINDOW_SAMPLES); // long monologues are cut so each phrase transcribes fast
+const MAX_PHRASE_WINDOWS = Math.ceil((SAMPLE_RATE * 5) / WINDOW_SAMPLES); // long monologues are cut so text shows up while the speaker is still talking
 // shortcut: fixed RMS threshold, switch to a VAD model (silero) if a noisy mic keeps phrases open
 export const SPEECH_RMS_THRESHOLD = 0.01;
 

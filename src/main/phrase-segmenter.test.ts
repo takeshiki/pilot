@@ -43,16 +43,16 @@ test('a short blip is dropped', () => {
 });
 
 test('a long phrase is cut inside its pause, not in the middle of speech', () => {
-  const phrases = segment(tone(7), silence(0.2), tone(5), silence(0.6));
+  const phrases = segment(tone(3.5), silence(0.2), tone(3), silence(1));
   assert.equal(phrases.length, 2);
   const firstPhraseSeconds = phrases[0].length / SAMPLE_RATE;
-  assert.ok(firstPhraseSeconds >= 7 && firstPhraseSeconds <= 7.25, `first phrase ${firstPhraseSeconds}s`);
+  assert.ok(firstPhraseSeconds >= 3.5 && firstPhraseSeconds <= 3.75, `first phrase ${firstPhraseSeconds}s`);
 });
 
-test('a long monologue without pauses is cut at 10 s', () => {
-  const phrases = segment(tone(25));
+test('a long monologue without pauses is cut at 5 s', () => {
+  const phrases = segment(tone(12));
   assert.deepEqual(
     phrases.map((phrase) => Math.round(phrase.length / SAMPLE_RATE)),
-    [10, 10, 5],
+    [5, 5, 2],
   );
 });
