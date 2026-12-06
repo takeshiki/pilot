@@ -283,13 +283,6 @@ bridge.onEvent((event) => {
     case 'answer-done': {
       const hint = hintElements.get(event.answerId);
       if (!hint) break;
-      // an auto hint with nothing to add answers exactly "—"
-      if (hint.answer.textContent?.trim() === '—') {
-        hint.item.remove();
-        hintElements.delete(event.answerId);
-        if (hintElements.size === 0) hintsView.append(hintsEmpty);
-        break;
-      }
       hint.item.setAttribute('aria-busy', 'false');
       if (event.outcome === 'cancelled') {
         hint.item.classList.add('is-cancelled');

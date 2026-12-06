@@ -52,12 +52,9 @@ const MAX_DOCUMENT_CHARACTERS = 150_000;
 const MIN_CLAUDE_UPTIME_FOR_RESTART_MS = 10_000;
 // a thought often spans several phrases: the hint waits until everyone has been quiet this long
 const AUTO_HINT_PAUSE_MS = 2000;
-// hints from every phrase would flood the chat
-const AUTO_HINT_MIN_INTERVAL_MS = 15_000;
 const AUTO_HINT_TASK =
-  'Якщо співрозмовник поставив питання, підкажи відповідь. Інакше дай корисне доповнення, факт з документів або уточнювальне питання. Якщо додати нічого — відповідай рівно «—».';
+  'Якщо в останніх репліках є питання, підкажи відповідь. Інакше дай корисне доповнення до сказаного: факт з документів, аргумент або уточнювальне питання.';
 const MANUAL_HINT_TASK = 'Підкажи, що мені відповісти на останнє питання чи тему співрозмовника.';
-const NOTHING_TO_ADD_ANSWER = '—';
 // Cmd+Enter and Esc are left alone: as global shortcuts they would break sending in Gmail/Slack and Esc everywhere
 const ASK_SHORTCUT = 'CommandOrControl+Shift+Enter';
 const TOGGLE_WINDOW_SHORTCUT = 'CommandOrControl+\\';
@@ -76,7 +73,6 @@ interface ActiveCall {
   readonly recording: CallRecording;
   readonly answers: Map<number, RecordedAnswer>;
   autoHintTimer?: NodeJS.Timeout;
-  lastAutoHintAt: number;
   readonly claudePath: string;
   claudeSession: ClaudeSession;
 }
@@ -127,7 +123,6 @@ async function startCall(): Promise<void> {
     claudeSession,
     recording: new CallRecording(join(app.getPath('documents'), 'open-copilot', 'sessions')),
     answers: new Map(),
-    lastAutoHintAt: 0,
     segmenters: {
       me: new PhraseSegmenter((phrase) => transcribePhrase('me', phrase)),
       them: new PhraseSegmenter((phrase) => transcribePhrase('them', phrase)),
@@ -195,7 +190,6 @@ function startClaudeSession(claudePath: string): ClaudeSession {
   claudeSession.on('done', (answerId, outcome, errorText) => {
     const recordedAnswer = activeCall?.answers.get(answerId);
     if (recordedAnswer) recordedAnswer.outcome = outcome;
-    if (recordedAnswer?.text.trim() === NOTHING_TO_ADD_ANSWER) activeCall?.answers.delete(answerId);
     sendEvent({ type: 'answer-done', answerId, outcome, errorText });
   });
   claudeSession.on('crashed', (errorText) => {
@@ -256,13 +250,10 @@ function scheduleAutoHint(call: ActiveCall): void {
   if (!isAutoHintsEnabled) return;
   // every new phrase restarts the pause, so a thought spread over phrases gets one hint
   clearTimeout(call.autoHintTimer);
-  const delay = Math.max(AUTO_HINT_PAUSE_MS, AUTO_HINT_MIN_INTERVAL_MS - (Date.now() - call.lastAutoHintAt));
   call.autoHintTimer = setTimeout(() => {
     call.autoHintTimer = undefined;
-    if (activeCall !== call || !isAutoHintsEnabled) return;
-    call.lastAutoHintAt = Date.now();
-    askAssistant(undefined, AUTO_HINT_TASK);
-  }, delay);
+    if (activeCall === call && isAutoHintsEnabled) askAssistant(undefined, AUTO_HINT_TASK);
+  }, AUTO_HINT_PAUSE_MS);
 }
 
 function askAssistant(customQuestion?: string, defaultTask = MANUAL_HINT_TASK): void {
