@@ -3,7 +3,7 @@ import { createServer } from 'node:net';
 import { availableParallelism } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { log } from './app-log.js';
-import { rootMeanSquare, SAMPLE_RATE } from './phrase-segmenter.js';
+import { MAX_PHRASE_SECONDS, rootMeanSquare, SAMPLE_RATE } from './phrase-segmenter.js';
 import { encodeWav } from './wav.js';
 
 const SERVER_READY_TIMEOUT_MS = 60_000;
@@ -11,6 +11,9 @@ const SERVER_READY_TIMEOUT_MS = 60_000;
 const STOP_DRAIN_TIMEOUT_MS = 20_000;
 // whisper.cpp returns no text for input shorter than 1 s, so short replies ("Так.") are padded with silence
 const MIN_TRANSCRIBED_SAMPLES = Math.round(SAMPLE_RATE * 1.1);
+// whisper encodes a 30 s window by default (50 frames per second); a window just over the longest phrase
+// cut the encoder from ~1000 to ~150-190 ms per phrase on an M-series Mac, at the cost of a rare word ending
+const AUDIO_CONTEXT_FRAMES = Math.ceil((MAX_PHRASE_SECONDS + 0.5) * 50);
 
 export interface WhisperTranscriberOptions {
   readonly serverPath: string;
@@ -45,6 +48,7 @@ export class WhisperTranscriber {
         ...['-m', this.options.modelPath, '-l', this.options.language],
         ...['--vad', '--vad-model', this.options.vadModelPath],
         ...['-t', String(availableParallelism())],
+        ...['-ac', String(AUDIO_CONTEXT_FRAMES)],
         ...['--host', '127.0.0.1', '--port', String(port)],
       ],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true },
