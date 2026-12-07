@@ -2,7 +2,7 @@ export const SAMPLE_RATE = 16000;
 
 const WINDOW_SAMPLES = 480; // 30 ms
 const PRE_ROLL_WINDOWS = 10; // 300 ms kept before speech starts, so the first syllable is not cut
-const END_SILENCE_WINDOWS = 27; // ~800 ms of silence closes a phrase: shorter cut words apart and whisper lost their context
+const END_SILENCE_WINDOWS = 17; // ~500 ms of silence closes a phrase: speed over keeping a slow thought in one phrase
 const MIN_SPEECH_WINDOWS = 8; // ~250 ms of speech, shorter blips are dropped
 export const MAX_PHRASE_SECONDS = 5;
 const MAX_PHRASE_WINDOWS = Math.ceil((SAMPLE_RATE * MAX_PHRASE_SECONDS) / WINDOW_SAMPLES); // long monologues are cut so text shows up while the speaker is still talking

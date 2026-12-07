@@ -29,7 +29,8 @@ const IS_WINDOWS_INSTALL = app.isPackaged && IS_WINDOWS;
 const MODELS_DIRECTORY = IS_WINDOWS_INSTALL
   ? join(app.getPath('userData'), 'models')
   : join(homedir(), '.local/share/whisper');
-const CLAUDE_MODEL = process.env.OPEN_COPILOT_CLAUDE_MODEL ?? 'haiku';
+// measured on short hints: sonnet answered faster than haiku and opus (first text ~2.6 s vs ~3.0 s)
+const CLAUDE_MODEL = process.env.OPEN_COPILOT_CLAUDE_MODEL ?? 'sonnet';
 const WHISPER_SERVER_PATH =
   process.env.OPEN_COPILOT_WHISPER_SERVER ??
   (IS_WINDOWS_INSTALL ? join(process.resourcesPath, 'whisper', 'whisper-server.exe') : 'whisper-server');
@@ -66,7 +67,7 @@ const MIN_CLAUDE_UPTIME_FOR_RESTART_MS = 10_000;
 // a recognized phrase already ends with 0.8 s of silence plus recognition time; this only merges a phrase arriving right after
 const AUTO_HINT_PAUSE_MS = 500;
 const AUTO_HINT_TASK =
-  'Якщо в останніх репліках є питання, підкажи відповідь. Інакше дай корисне доповнення до сказаного: факт з документів, аргумент або уточнювальне питання.';
+  'Якщо в останніх репліках є питання, підкажи відповідь: основну ідею і принцип, за яким це працює, своїми словами, і один сильний поінт, який варто сказати. Інакше дай корисне доповнення до сказаного: факт, аргумент або уточнювальне питання.';
 const MANUAL_HINT_TASK = 'Підкажи, що мені відповісти на останнє питання чи тему співрозмовника.';
 // Cmd+Enter and Esc are left alone: as global shortcuts they would break sending in Gmail/Slack and Esc everywhere
 const ASK_SHORTCUT = 'CommandOrControl+Shift+Enter';
@@ -77,7 +78,7 @@ const ASSISTANT_INSTRUCTIONS = `Ти — асистент користувача
 - перший рядок: суть відповіді одним реченням;
 - далі до 5 коротких пунктів, кожен починається з "- ".
 Без вступу, заголовків і жирного шрифту.
-Якщо питання стосується документів користувача, спирайся на них. Якщо відповіді немає ні в документах, ні в розмові, так і скажи.
+Якщо питання стосується документів користувача, спирайся на них. Загальні питання (технології, поняття, як щось працює) пояснюй зі своїх знань, навіть якщо в документах цього немає: основна ідея, принцип роботи простими словами і сильний поінт, який користувач може сказати вголос. Не пиши, що документів на цю тему немає.
 Транскрипт розпізнано автоматично з української, і в ньому бувають помилки: перекручені слова, англійські терміни, записані кирилицею або схожими словами (наприклад, «Null.js» замість Node.js, «UN-driven» замість event-driven, «ріші буст» замість XGBoost, «Пскільки» замість «Скільки», «поїтані джава» замість «по Java»). Сприймай кожне дивне чи безглузде слово як помилку розпізнавання: підбирай слово, схоже за звучанням або за значенням, яке найкраще пасує до теми розмови, документів і попередніх реплік, і відповідай на задумане питання. Не вказуй на помилки розпізнавання і не перепитуй через них.`;
 
 interface ActiveCall {
