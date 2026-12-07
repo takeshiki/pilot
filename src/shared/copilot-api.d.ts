@@ -45,6 +45,9 @@ interface CopilotApi {
   sendAudioFrames(speaker: TranscriptSpeaker, samples: Float32Array): void;
   /** Writes a line to the app log file (pilot.log) */
   log(message: string): void;
+  hasSpeechmaticsKey(): Promise<boolean>;
+  /** Checks the key with Speechmatics before saving; an empty key removes the saved one (calls go back to whisper). */
+  saveSpeechmaticsKey(apiKey: string): Promise<void>;
   getPathForFile(file: File): string;
   onEvent(listener: (event: CopilotEvent) => void): void;
 }

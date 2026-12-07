@@ -343,6 +343,28 @@ kbd {
 
 /* ---- documents ---- */
 
+.key-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.key-form label {
+  flex-basis: 100%;
+}
+
+.key-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+}
+
 #drop-zone {
   border: 1px dashed var(--hairline);
   border-radius: 10px;

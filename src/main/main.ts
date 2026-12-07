@@ -1,7 +1,7 @@
-import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, screen, session } from 'electron';
+import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, safeStorage, screen, session } from 'electron';
 import electronUpdater from 'electron-updater';
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { availableParallelism, homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -10,6 +10,7 @@ import { ClaudeSession } from './claude-session.js';
 import { extractDocumentText, extractVocabularyTerms, SUPPORTED_DOCUMENT_EXTENSIONS } from './documents.js';
 import { getLogFilePath, log, openLogFile } from './app-log.js';
 import { PhraseSegmenter, rootMeanSquare, SAMPLE_RATE, SPEECH_RMS_THRESHOLD } from './phrase-segmenter.js';
+import { requestTemporaryKey, SpeechmaticsStream, type VocabularyTerm } from './speechmatics-stream.js';
 import { isWhisperHallucination } from './transcript-phrases.js';
 import { WhisperTranscriber } from './whisper-transcriber.js';
 import {
@@ -59,12 +60,28 @@ const CUDA_WHISPER_DOWNLOAD = {
   sha256: '443110ddaad70d4290ab2e77179e31cf712035bbc4fad56bb4519a90c917b39c',
   path: join(app.getPath('userData'), 'whisper-cuda.zip'),
 };
+// with a saved key calls are recognized by Speechmatics; without one by the local whisper
+const SPEECHMATICS_KEY_PATH = join(app.getPath('userData'), 'speechmatics-key.bin');
+// a short list: on the owner's call 4 terms gave clean text, 125 general terms made it "hear" Tableau and Jupyter
+const CORE_VOCABULARY: VocabularyTerm[] = [
+  { content: 'Python', sounds_like: ['пайтон'] },
+  { content: 'Java', sounds_like: ['джава'] },
+  { content: 'JavaScript', sounds_like: ['джаваскрипт'] },
+  { content: 'SQL', sounds_like: ['еск\'юель', 'сіквел'] },
+  { content: 'API', sounds_like: ['ей пі ай'] },
+  { content: 'open source', sounds_like: ['опен сорс'] },
+  { content: 'machine learning', sounds_like: ['машин лернінг'] },
+  { content: 'data science', sounds_like: ['дата сайнс'] },
+  { content: 'LLM', sounds_like: ['ель ель ем'] },
+  { content: 'ChatGPT', sounds_like: ['чат джі пі ті'] },
+  { content: 'Claude', sounds_like: ['клод'] },
+];
 const TRANSCRIPT_WINDOW_FOR_QUESTION_MS = 2 * 60_000;
 // ~50k tokens: a bigger context slows down every answer
 const MAX_DOCUMENT_CHARACTERS = 150_000;
 // a crash right after start (not logged in, bad model) must not turn into a restart loop
 const MIN_CLAUDE_UPTIME_FOR_RESTART_MS = 10_000;
-// a recognized phrase already ends with 0.8 s of silence plus recognition time; this only merges a phrase arriving right after
+// a recognized line already ends with a 0.5 s pause plus recognition time; this only merges a line arriving right after
 const AUTO_HINT_PAUSE_MS = 500;
 const AUTO_HINT_TASK =
   'Якщо в останніх репліках є питання, підкажи відповідь: основну ідею і принцип, за яким це працює, своїми словами, і один сильний поінт, який варто сказати. Інакше дай корисне доповнення до сказаного: факт, аргумент або уточнювальне питання.';
@@ -81,9 +98,19 @@ const ASSISTANT_INSTRUCTIONS = `Ти — асистент користувача
 Якщо питання стосується документів користувача, спирайся на них. Загальні питання (технології, поняття, як щось працює) пояснюй зі своїх знань, навіть якщо в документах цього немає: основна ідея, принцип роботи простими словами і сильний поінт, який користувач може сказати вголос. Не пиши, що документів на цю тему немає.
 Транскрипт розпізнано автоматично з української, і в ньому бувають помилки: перекручені слова, англійські терміни, записані кирилицею або схожими словами (наприклад, «Null.js» замість Node.js, «UN-driven» замість event-driven, «ріші буст» замість XGBoost, «Пскільки» замість «Скільки», «поїтані джава» замість «по Java»). Сприймай кожне дивне чи безглузде слово як помилку розпізнавання: підбирай слово, схоже за звучанням або за значенням, яке найкраще пасує до теми розмови, документів і попередніх реплік, і відповідай на задумане питання. Не вказуй на помилки розпізнавання і не перепитуй через них.`;
 
+interface CallTranscription {
+  push(speaker: TranscriptSpeaker, samples: Float32Array): void;
+  /** finishes the text of the audio already pushed */
+  stop(): Promise<void>;
+}
+
+interface TranscriptionListener {
+  readonly onText: (speaker: TranscriptSpeaker, text: string) => void;
+  readonly onError: (error: Error) => void;
+}
+
 interface ActiveCall {
-  readonly transcriber: WhisperTranscriber;
-  readonly segmenters: Record<TranscriptSpeaker, PhraseSegmenter>;
+  readonly transcription: CallTranscription;
   readonly recording: CallRecording;
   readonly answers: Map<number, RecordedAnswer>;
   autoHintTimer?: NodeJS.Timeout;
@@ -113,32 +140,47 @@ async function startCall(): Promise<void> {
   const startedAt = Date.now();
   log('call starting');
   const claudePath = resolveClaudePath();
-  if (IS_WINDOWS_INSTALL) await downloadModelsIfMissing();
+  const speechmaticsApiKey = readSpeechmaticsApiKey();
+  if (IS_WINDOWS_INSTALL && !speechmaticsApiKey) await downloadModelsIfMissing();
   if (activeCall) return;
 
-  transcriptLines = [];
+  // after stop the recognized tail still belongs to this call's recording, even if a new call has started
+  const callTranscriptLines: TranscriptLine[] = [];
+  transcriptLines = callTranscriptLines;
+  let call: ActiveCall | undefined;
+  const listener: TranscriptionListener = {
+    onText: (speaker, text) => {
+      const line: TranscriptLine = { speaker, text, timestamp: Date.now() };
+      callTranscriptLines.push(line);
+      if (!call || (activeCall && activeCall !== call)) return;
+      sendEvent({ type: 'transcript-line', line });
+      if (activeCall === call) scheduleAutoHint(call);
+    },
+    onError: (error) => {
+      if (call && activeCall === call) sendStatus(`Розпізнавання мови: ${error.message}`, true);
+    },
+  };
   const claudeSession = startClaudeSession(claudePath);
-  let transcriber: WhisperTranscriber;
+  let transcription: CallTranscription;
   try {
-    transcriber = await startTranscriber();
+    transcription = speechmaticsApiKey
+      ? await startSpeechmaticsTranscription(speechmaticsApiKey, listener)
+      : await startWhisperTranscription(listener);
   } catch (error) {
     log(`call failed to start: ${(error as Error).message}`);
     claudeSession.stop();
     throw error;
   }
-  log(`call started in ${Date.now() - startedAt} ms`);
+  log(`call started in ${Date.now() - startedAt} ms with ${speechmaticsApiKey ? 'speechmatics' : 'whisper'}`);
 
-  activeCall = {
-    transcriber,
+  call = {
+    transcription,
     claudePath,
     claudeSession,
     recording: new CallRecording(join(app.getPath('documents'), 'open-copilot', 'sessions')),
     answers: new Map(),
-    segmenters: {
-      me: new PhraseSegmenter((phrase) => transcribePhrase('me', phrase)),
-      them: new PhraseSegmenter((phrase) => transcribePhrase('them', phrase)),
-    },
   };
+  activeCall = call;
   registerShortcuts();
   sendEvent({ type: 'call-state', isActive: true });
 }
@@ -153,9 +195,113 @@ async function stopCall(): Promise<void> {
   activeCall = undefined;
   sendEvent({ type: 'call-state', isActive: false });
   // phrases still being recognized belong to the recording
-  await call.transcriber.stop();
+  await call.transcription.stop();
   call.recording.finish(callTranscriptLines, [...call.answers.values()]);
   sendStatus(`Запис збережено: ${call.recording.directory}`);
+}
+
+async function startSpeechmaticsTranscription(apiKey: string, listener: TranscriptionListener): Promise<CallTranscription> {
+  const temporaryKey = await requestTemporaryKey(apiKey);
+  const vocabulary = buildSpeechmaticsVocabulary();
+  log(`speechmatics vocabulary: ${vocabulary.map((term) => term.content).join(', ')}`);
+  const openStream = (speaker: TranscriptSpeaker): Promise<SpeechmaticsStream> =>
+    SpeechmaticsStream.open({
+      temporaryKey,
+      language: 'uk',
+      vocabulary,
+      label: speaker,
+      onUtterance: (text) => listener.onText(speaker, text),
+      onError: listener.onError,
+    });
+  const [me, them] = await Promise.all([openStream('me'), openStream('them')]);
+  const streams = { me, them };
+  return {
+    push: (speaker, samples) => streams[speaker].push(samples),
+    stop: async () => {
+      await Promise.all([streams.me.stop(), streams.them.stop()]);
+    },
+  };
+}
+
+async function startWhisperTranscription(listener: TranscriptionListener): Promise<CallTranscription> {
+  const transcriber = await startTranscriber();
+  const transcribePhrase = (speaker: TranscriptSpeaker, phrase: Float32Array): void => {
+    // documents added during the call reach the next phrase
+    transcriber.vocabularyPrompt = buildVocabularyPrompt();
+    transcriber
+      .transcribe(phrase, speaker)
+      .then((text) => {
+        if (text === '') return;
+        if (isWhisperHallucination(text)) log(`phrase ${speaker} dropped as a whisper phantom: "${text}"`);
+        else listener.onText(speaker, text);
+      })
+      .catch(listener.onError);
+  };
+  const segmenters = {
+    me: new PhraseSegmenter((phrase) => transcribePhrase('me', phrase)),
+    them: new PhraseSegmenter((phrase) => transcribePhrase('them', phrase)),
+  };
+  return {
+    push: (speaker, samples) => segmenters[speaker].push(samples),
+    stop: () => transcriber.stop(),
+  };
+}
+
+function readSpeechmaticsApiKey(): string | undefined {
+  if (!existsSync(SPEECHMATICS_KEY_PATH)) return undefined;
+  return safeStorage.decryptString(readFileSync(SPEECHMATICS_KEY_PATH));
+}
+
+/** An empty key removes the saved one, so calls go back to whisper. */
+async function saveSpeechmaticsApiKey(apiKey: string): Promise<void> {
+  const trimmedKey = apiKey.trim();
+  if (trimmedKey === '') {
+    rmSync(SPEECHMATICS_KEY_PATH, { force: true });
+    log('speechmatics key removed');
+    return;
+  }
+  await requestTemporaryKey(trimmedKey);
+  writeFileSync(SPEECHMATICS_KEY_PATH, safeStorage.encryptString(trimmedKey));
+  log('speechmatics key saved');
+}
+
+const termPronunciations = new Map<string, string[]>();
+
+function buildSpeechmaticsVocabulary(): VocabularyTerm[] {
+  const coreTerms = new Set(CORE_VOCABULARY.map((term) => term.content));
+  const documentTerms = buildVocabularyPrompt()
+    .split(', ')
+    .filter((term) => term !== '' && !coreTerms.has(term))
+    .map((content) => {
+      const spoken = termPronunciations.get(content);
+      return spoken?.length ? { content, sounds_like: spoken } : { content };
+    });
+  return [...CORE_VOCABULARY, ...documentTerms];
+}
+
+// Speechmatics reads English terms with Ukrainian rules, so it is told how a Ukrainian says them (XGBoost → «ікс джі буст»)
+async function generateTermPronunciations(): Promise<void> {
+  const terms = buildVocabularyPrompt()
+    .split(', ')
+    .filter((term) => term !== '' && !termPronunciations.has(term));
+  const claudePath = IS_WINDOWS ? findClaudeExecutable(homedir(), process.env.PATH ?? '') : 'claude';
+  if (terms.length === 0 || !claudePath) return;
+  const startedAt = Date.now();
+  const prompt =
+    'Для кожного терміна нижче напиши 1–2 варіанти, як його вимовляє українець у розмові, кирилицею, малими літерами (XGBoost → "ікс джі буст"). ' +
+    'Пропусти терміни, вимова яких збігається зі звичайним українським словом. Відповідь — лише JSON-обʼєкт {"термін": ["вимова"]}, без пояснень.\n' +
+    `Терміни: ${terms.join(', ')}`;
+  const { stdout } = await promisify(execFile)(
+    claudePath,
+    ['-p', prompt, '--model', 'haiku', '--tools', '', '--strict-mcp-config', '--setting-sources', ''],
+    { cwd: app.getPath('userData'), timeout: 120_000, windowsHide: true },
+  );
+  const pronunciations = JSON.parse(stdout.slice(stdout.indexOf('{'), stdout.lastIndexOf('}') + 1)) as Record<string, unknown>;
+  for (const term of terms) {
+    const spoken = pronunciations[term];
+    termPronunciations.set(term, Array.isArray(spoken) ? spoken.filter((item) => typeof item === 'string').slice(0, 2) : []);
+  }
+  log(`term pronunciations for ${terms.length} terms in ${Date.now() - startedAt} ms: ${JSON.stringify(Object.fromEntries(termPronunciations))}`);
 }
 
 async function startTranscriber(): Promise<WhisperTranscriber> {
@@ -180,7 +326,6 @@ function createTranscriber(serverPath: string): WhisperTranscriber {
     language: 'uk',
     vadModelPath: WHISPER_VAD_MODEL_PATH,
   });
-  transcriber.vocabularyPrompt = buildVocabularyPrompt();
   return transcriber;
 }
 
@@ -323,31 +468,6 @@ ${documentBlocks}
 </documents>`;
 }
 
-function transcribePhrase(speaker: TranscriptSpeaker, phrase: Float32Array): void {
-  const call = activeCall;
-  if (!call) return;
-  const timestamp = Date.now();
-  // after stop the recognized tail still belongs to this call's recording, even if a new call has started
-  const callTranscriptLines = transcriptLines;
-  call.transcriber
-    .transcribe(phrase, speaker)
-    .then((text) => {
-      if (text === '') return;
-      if (isWhisperHallucination(text)) {
-        log(`phrase ${speaker} dropped as a whisper phantom: "${text}"`);
-        return;
-      }
-      const line: TranscriptLine = { speaker, text, timestamp };
-      callTranscriptLines.push(line);
-      if (activeCall && activeCall !== call) return;
-      sendEvent({ type: 'transcript-line', line });
-      if (activeCall === call) scheduleAutoHint(call);
-    })
-    .catch((error: Error) => {
-      if (activeCall === call) sendStatus(`Розпізнавання мови: ${error.message}`, true);
-    });
-}
-
 function scheduleAutoHint(call: ActiveCall): void {
   if (!isAutoHintsEnabled) return;
   // every new phrase restarts the pause, so a thought spread over phrases gets one hint
@@ -429,7 +549,7 @@ function onDocumentsChanged(): void {
       characterCount: document.text.length,
     })),
   });
-  if (activeCall) activeCall.transcriber.vocabularyPrompt = buildVocabularyPrompt();
+  generateTermPronunciations().catch((error: Error) => log(`term pronunciations failed: ${error.message}`));
   // the documents live in the system prompt, which is fixed for a running claude process
   restartClaudeSession();
 }
@@ -518,12 +638,17 @@ function registerIpcHandlers(): void {
     if (documents.delete(path)) onDocumentsChanged();
   });
   ipcMain.on('log', (_event, message: unknown) => log(`renderer: ${String(message)}`));
+  ipcMain.handle('has-speechmatics-key', () => existsSync(SPEECHMATICS_KEY_PATH));
+  ipcMain.handle('save-speechmatics-key', (_event, apiKey: unknown) => {
+    if (typeof apiKey !== 'string') throw new Error('the key must be a string');
+    return saveSpeechmaticsApiKey(apiKey);
+  });
   ipcMain.on('audio-frames', (_event, speaker: TranscriptSpeaker, samples: unknown) => {
     if (!(samples instanceof Float32Array)) throw new Error('audio frames must be a Float32Array');
     if (speaker !== 'me' && speaker !== 'them') throw new Error(`unknown speaker ${String(speaker)}`);
     if (!activeCall) return;
     activeCall.recording.appendAudio(speaker, samples);
-    activeCall.segmenters[speaker].push(samples);
+    activeCall.transcription.push(speaker, samples);
     logAudioLevel(speaker, samples);
   });
 }
@@ -568,10 +693,11 @@ app.whenReady().then(() => {
     `Pilot ${app.getVersion()} ${process.platform}/${process.arch} packaged=${app.isPackaged} cpus=${availableParallelism()}` +
       ` whisper=${WHISPER_SERVER_PATH} model=${existsSync(WHISPER_MODEL_PATH) ? 'present' : 'missing'}` +
       ` vad=${existsSync(WHISPER_VAD_MODEL_PATH) ? 'present' : 'missing'} claudeModel=${CLAUDE_MODEL}` +
+      ` speechmaticsKey=${existsSync(SPEECHMATICS_KEY_PATH) ? 'saved' : 'missing'}` +
       (IS_WINDOWS ? ` nvidiaDriver=${hasNvidiaDriver()} cudaWhisper=${existsSync(CUDA_WHISPER_SERVER_PATH) ? 'ready' : 'missing'}` : ''),
   );
   if (IS_WINDOWS_INSTALL) checkForUpdatesWithConsent();
-  if (IS_WINDOWS_INSTALL && hasNvidiaDriver()) {
+  if (IS_WINDOWS_INSTALL && hasNvidiaDriver() && !existsSync(SPEECHMATICS_KEY_PATH)) {
     prepareCudaWhisper().catch((error: Error) => sendStatus(`Прискорення для відеокарти: ${error.message}`, true));
   }
 });
@@ -580,7 +706,7 @@ app.on('window-all-closed', () => app.quit());
 app.on('will-quit', (event) => {
   globalShortcut.unregisterAll();
   if (!activeCall) return;
-  // the recording waits for whisper to finish the queued phrases
+  // the recording waits for the text of the audio already sent
   event.preventDefault();
   void stopCall().finally(() => app.quit());
 });

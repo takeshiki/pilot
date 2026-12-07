@@ -27,6 +27,7 @@
       <button type="button" class="bar-action" id="ask-button" hidden>
         Підказати <kbd id="ask-shortcut-key"></kbd>
       </button>
+      <button type="button" class="bar-action" id="open-speechmatics-key">API key</button>
       <button type="button" class="bar-action" id="hide-window">
         Згорнути <kbd id="hide-shortcut-key"></kbd>
       </button>
@@ -47,6 +48,11 @@
       </ol>
       <ol class="view transcript" id="transcript-view" role="tabpanel" aria-labelledby="tab-transcript" hidden></ol>
       <div class="view" id="documents-view" role="tabpanel" aria-labelledby="tab-documents" hidden>
+        <form id="speechmatics-key-form" class="key-form">
+          <label for="speechmatics-key-input" id="speechmatics-key-state">Ключ Speechmatics</label>
+          <input id="speechmatics-key-input" type="password" autocomplete="off" placeholder="Встав API key…" />
+          <button type="submit" class="ghost">Зберегти</button>
+        </form>
         <div id="drop-zone">Перетягни сюди PDF, DOCX, MD або TXT, щоб Claude їх знав</div>
         <button type="button" id="add-documents" class="ghost">Додати документи</button>
         <ul id="document-list"></ul>

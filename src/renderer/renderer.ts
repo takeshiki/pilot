@@ -47,6 +47,8 @@ const questionForm = byId<HTMLFormElement>('question-form');
 const questionInput = byId<HTMLInputElement>('question-input');
 const autoHintsCheckbox = byId<HTMLInputElement>('auto-hints');
 const statusLine = byId('status');
+const speechmaticsKeyForm = byId<HTMLFormElement>('speechmatics-key-form');
+const speechmaticsKeyInput = byId<HTMLInputElement>('speechmatics-key-input');
 const callOnlyElements = ['recording', 'auto-hints-toggle', 'ask-button'].map((id) => byId(id));
 const tabs = [
   { tab: byId('tab-hints'), view: hintsView },
@@ -257,6 +259,13 @@ function renderDocuments(documents: DocumentSummary[]): void {
   );
 }
 
+async function showSpeechmaticsKeyState(): Promise<void> {
+  const hasKey = await bridge.hasSpeechmaticsKey();
+  byId('speechmatics-key-state').textContent = hasKey
+    ? 'Ключ Speechmatics збережено: розпізнає Speechmatics. Порожнє поле + Зберегти — назад на whisper'
+    : 'Ключ Speechmatics не задано: розпізнає локальний whisper';
+}
+
 async function addDocuments(paths?: string[]): Promise<void> {
   showStatus('Читаю документи…');
   try {
@@ -337,6 +346,23 @@ byId('ask-button').addEventListener('click', () => bridge.ask());
 byId('hide-window').addEventListener('click', () => bridge.hideWindow());
 byId('quit-app').addEventListener('click', () => bridge.quitApp());
 byId('add-documents').addEventListener('click', () => addDocuments());
+byId('open-speechmatics-key').addEventListener('click', () => {
+  selectTab(documentsView);
+  speechmaticsKeyInput.focus();
+});
+speechmaticsKeyForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  showStatus('Перевіряю ключ…');
+  try {
+    await bridge.saveSpeechmaticsKey(speechmaticsKeyInput.value);
+    speechmaticsKeyInput.value = '';
+    showStatus('');
+    await showSpeechmaticsKeyState();
+  } catch (error) {
+    showStatus(errorMessage(error), true);
+  }
+});
+void showSpeechmaticsKeyState();
 autoHintsCheckbox.addEventListener('change', () => bridge.setAutoHints(autoHintsCheckbox.checked));
 byId('copy-answer').addEventListener('click', async () => {
   const lastHint = [...hintElements.values()].at(-1);
