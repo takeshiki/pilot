@@ -41,6 +41,8 @@ interface CopilotApi {
   setPanelRects(rects: PanelRect[]): void;
   /** Without paths a file dialog is opened. */
   addDocuments(paths?: string[]): Promise<void>;
+  /** Pasted text becomes a document named after its first line. */
+  addDocumentText(text: string): Promise<void>;
   removeDocument(path: string): void;
   sendAudioFrames(speaker: TranscriptSpeaker, samples: Float32Array): void;
   /** Writes a line to the app log file (pilot.log) */

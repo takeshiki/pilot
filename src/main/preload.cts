@@ -10,6 +10,7 @@ const copilotApi: CopilotApi = {
   quitApp: () => ipcRenderer.send('quit-app'),
   setPanelRects: (rects) => ipcRenderer.send('set-panel-rects', rects),
   addDocuments: (paths) => ipcRenderer.invoke('add-documents', paths),
+  addDocumentText: (text) => ipcRenderer.invoke('add-document-text', text),
   removeDocument: (path) => ipcRenderer.send('remove-document', path),
   sendAudioFrames: (speaker, samples) => ipcRenderer.send('audio-frames', speaker, samples),
   log: (message) => ipcRenderer.send('log', message),

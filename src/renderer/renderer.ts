@@ -27,7 +27,7 @@ registerProcessor('audio-frames', AudioFramesProcessor);
 const bridge = window.copilot;
 const isMac = navigator.userAgent.includes('Mac');
 // a list scrolled this close to its end keeps following new content
-const STICK_TO_BOTTOM_PX = 48;
+const STICK_TO_BOTTOM_PX = 4;
 
 function byId<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -47,6 +47,8 @@ const questionForm = byId<HTMLFormElement>('question-form');
 const questionInput = byId<HTMLInputElement>('question-input');
 const autoHintsCheckbox = byId<HTMLInputElement>('auto-hints');
 const statusLine = byId('status');
+const scrollToBottomButton = byId<HTMLButtonElement>('scroll-to-bottom');
+const documentTextInput = byId<HTMLTextAreaElement>('document-text-input');
 const speechmaticsKeyForm = byId<HTMLFormElement>('speechmatics-key-form');
 const speechmaticsKeyInput = byId<HTMLInputElement>('speechmatics-key-input');
 const callOnlyElements = ['recording', 'auto-hints-toggle', 'ask-button'].map((id) => byId(id));
@@ -84,24 +86,25 @@ function isScrolledToBottom(list: HTMLElement): boolean {
   return list.scrollHeight - list.scrollTop - list.clientHeight < STICK_TO_BOTTOM_PX;
 }
 
-// set by the user's own scrolling only: a smooth scroll in progress is not at the bottom yet
-const viewsNotFollowingBottom = new Set<HTMLElement>();
+// like a messenger: a view at its end follows new content, a view the user scrolled up stays where it is
+const viewsFollowingBottom = new Set<HTMLElement>(tabs.map(({ view }) => view));
 
 function followBottom(view: HTMLElement): void {
-  // the smoothness comes from CSS, so reduced motion turns it off
-  if (!viewsNotFollowingBottom.has(view)) view.scrollTo({ top: view.scrollHeight });
+  if (viewsFollowingBottom.has(view)) view.scrollTop = view.scrollHeight;
+  updateScrollToBottomButton();
 }
 
 function watchUserScrolling(view: HTMLElement): void {
-  view.addEventListener('wheel', (event) => {
-    if (event.deltaY < 0) viewsNotFollowingBottom.add(view);
-  });
-  view.addEventListener('keydown', (event) => {
-    if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) viewsNotFollowingBottom.add(view);
-  });
   view.addEventListener('scroll', () => {
-    if (isScrolledToBottom(view)) viewsNotFollowingBottom.delete(view);
+    if (isScrolledToBottom(view)) viewsFollowingBottom.add(view);
+    else viewsFollowingBottom.delete(view);
+    updateScrollToBottomButton();
   });
+}
+
+function updateScrollToBottomButton(): void {
+  const visibleView = tabs.find(({ view }) => !view.hidden)?.view;
+  scrollToBottomButton.hidden = !visibleView || visibleView === documentsView || isScrolledToBottom(visibleView);
 }
 
 function sendPanelRects(): void {
@@ -174,6 +177,7 @@ function selectTab(selectedView: HTMLElement): void {
     tab.setAttribute('aria-selected', String(isSelected));
     view.hidden = !isSelected;
   }
+  followBottom(selectedView);
 }
 
 function showCallScreen(isActive: boolean): void {
@@ -190,7 +194,7 @@ function showCallScreen(isActive: boolean): void {
     ? 'Слухаю. Підказки зʼявлятимуться самі в паузах розмови.'
     : 'Натисни ▶ — і підказки зʼявлятимуться самі в паузах розмови.';
   if (isActive) {
-    viewsNotFollowingBottom.clear();
+    for (const { view } of tabs) viewsFollowingBottom.add(view);
     hintElements.clear();
     hintsView.replaceChildren(hintsEmpty);
     transcriptView.replaceChildren();
@@ -346,6 +350,20 @@ byId('ask-button').addEventListener('click', () => bridge.ask());
 byId('hide-window').addEventListener('click', () => bridge.hideWindow());
 byId('quit-app').addEventListener('click', () => bridge.quitApp());
 byId('add-documents').addEventListener('click', () => addDocuments());
+byId<HTMLFormElement>('document-text-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  try {
+    await bridge.addDocumentText(documentTextInput.value);
+    documentTextInput.value = '';
+    showStatus('');
+  } catch (error) {
+    showStatus(errorMessage(error), true);
+  }
+});
+scrollToBottomButton.addEventListener('click', () => {
+  const visibleView = tabs.find(({ view }) => !view.hidden)?.view;
+  visibleView?.scrollTo({ top: visibleView.scrollHeight, behavior: 'smooth' });
+});
 byId('open-speechmatics-key').addEventListener('click', () => {
   selectTab(documentsView);
   speechmaticsKeyInput.focus();

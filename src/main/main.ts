@@ -525,19 +525,33 @@ async function addDocuments(paths?: string[]): Promise<void> {
     for (const filePath of filePaths) {
       const text = (await extractDocumentText(filePath)).trim();
       if (text === '') throw new Error(`${basename(filePath)}: у файлі немає тексту (скан без OCR?)`);
-      const otherDocumentsCharacters = [...documents]
-        .filter(([documentPath]) => documentPath !== filePath)
-        .reduce((total, [, document]) => total + document.text.length, 0);
-      if (otherDocumentsCharacters + text.length > MAX_DOCUMENT_CHARACTERS) {
-        throw new Error(
-          `${basename(filePath)}: документи завеликі, разом ${otherDocumentsCharacters + text.length} символів при максимумі ${MAX_DOCUMENT_CHARACTERS}`,
-        );
-      }
-      documents.set(filePath, { name: basename(filePath), text });
+      addDocument(filePath, basename(filePath), text);
     }
   } finally {
     onDocumentsChanged();
   }
+}
+
+function addDocumentText(pastedText: string): void {
+  const text = pastedText.trim();
+  if (text === '') throw new Error('Встав текст, щоб додати його як документ');
+  const firstLine = text.split('\n', 1)[0].trim();
+  const name = firstLine.length > 40 ? `${firstLine.slice(0, 40)}…` : firstLine;
+  // pasted texts have no path, so a unique key stands in for it
+  addDocument(`pasted:${Date.now()}`, name, text);
+  onDocumentsChanged();
+}
+
+function addDocument(key: string, name: string, text: string): void {
+  const otherDocumentsCharacters = [...documents]
+    .filter(([documentKey]) => documentKey !== key)
+    .reduce((total, [, document]) => total + document.text.length, 0);
+  if (otherDocumentsCharacters + text.length > MAX_DOCUMENT_CHARACTERS) {
+    throw new Error(
+      `${name}: документи завеликі, разом ${otherDocumentsCharacters + text.length} символів при максимумі ${MAX_DOCUMENT_CHARACTERS}`,
+    );
+  }
+  documents.set(key, { name, text });
 }
 
 function onDocumentsChanged(): void {
@@ -634,6 +648,10 @@ function registerIpcHandlers(): void {
     }
   });
   ipcMain.handle('add-documents', (_event, paths?: string[]) => addDocuments(paths));
+  ipcMain.handle('add-document-text', (_event, text: unknown) => {
+    if (typeof text !== 'string') throw new Error('document text must be a string');
+    addDocumentText(text);
+  });
   ipcMain.on('remove-document', (_event, path: string) => {
     if (documents.delete(path)) onDocumentsChanged();
   });

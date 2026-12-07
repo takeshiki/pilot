@@ -188,10 +188,6 @@ kbd {
   .wave i {
     animation: none;
   }
-
-  .view {
-    scroll-behavior: auto;
-  }
 }
 
 .toggle {
@@ -244,6 +240,39 @@ kbd {
   height: min(60vh, 640px);
   padding: 0;
   overflow: hidden;
+  position: relative;
+}
+
+.scroll-to-bottom {
+  position: absolute;
+  right: 16px;
+  bottom: 56px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid var(--hairline);
+  background: var(--glass-strong);
+  color: var(--text);
+}
+
+.text-document-form {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.text-document-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
 }
 
 .tabs {
@@ -266,7 +295,6 @@ kbd {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  scroll-behavior: smooth;
   margin: 0;
   padding: 4px 16px 12px;
   list-style: none;

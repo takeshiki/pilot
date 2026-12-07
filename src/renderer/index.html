@@ -55,9 +55,14 @@
         </form>
         <div id="drop-zone">Перетягни сюди PDF, DOCX, MD або TXT, щоб Claude їх знав</div>
         <button type="button" id="add-documents" class="ghost">Додати документи</button>
+        <form id="document-text-form" class="text-document-form">
+          <textarea id="document-text-input" rows="4" placeholder="Або встав сюди текст: резюме, опис вакансії, нотатки…" aria-label="Текст документа"></textarea>
+          <button type="submit" class="ghost">Додати текст</button>
+        </form>
         <ul id="document-list"></ul>
       </div>
 
+      <button type="button" class="scroll-to-bottom" id="scroll-to-bottom" title="Донизу" aria-label="Прокрутити донизу" hidden>↓</button>
       <form id="question-form" class="composer">
         <input id="question-input" autocomplete="off" placeholder="Спитати Claude…" aria-label="Своє питання" />
         <button type="submit" class="icon-button" aria-label="Спитати">↵</button>
